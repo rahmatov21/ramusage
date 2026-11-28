@@ -302,7 +302,32 @@ def normalize_audio_name(fname: str) -> tuple[str, str]:
     return f"{stem}{new_ext}", mime
 
 
-def openrouter_qwen_transcribe(ork: str, audio_bytes: bytes, fname: str, lang: str = "uz") -> str:
+def openrouter_asr_transcribe(ork: str, audio_bytes: bytes, fname: str, lang: str = "uz") -> str:
+    """Primary STT: OpenRouter qwen/qwen3-asr-0.6b via /api/v1/audio/transcriptions."""
+    safe_name, mime = normalize_audio_name(fname)
+    model = os.environ.get("OPENROUTER_ASR_MODEL", "qwen/qwen3-asr-0.6b").strip() or "qwen/qwen3-asr-0.6b"
+    data = {"model": model}
+    if lang in ("uz", "ru", "en"):
+        data["language"] = lang
+    r = SESSION.post(
+        "https://openrouter.ai/api/v1/audio/transcriptions",
+        headers={
+            "Authorization": f"Bearer {ork}",
+            "HTTP-Referer": "https://t.me/UzScribeBot",
+            "X-Title": "UzScribeBot",
+        },
+        data=data,
+        files={"file": (safe_name, audio_bytes, mime)},
+        timeout=75,
+    )
+    if not r.ok:
+        print(f"[openrouter-asr] {model} {r.status_code}: {r.text[:250]}", flush=True)
+        r.raise_for_status()
+    return (r.json().get("text") or "").strip()
+
+
+def openrouter_omni_transcribe(ork: str, audio_bytes: bytes, fname: str, lang: str = "uz") -> str:
+    """Fallback 1: OpenRouter qwen/qwen3.8-omni-flash via chat/completions input_audio."""
     safe_name, _ = normalize_audio_name(fname)
     fmt = Path(safe_name).suffix.lstrip(".").lower() or "ogg"
     model = os.environ.get("OPENROUTER_STT_MODEL", "qwen/qwen3.8-omni-flash").strip() or "qwen/qwen3.8-omni-flash"
@@ -336,7 +361,7 @@ def openrouter_qwen_transcribe(ork: str, audio_bytes: bytes, fname: str, lang: s
         timeout=90,
     )
     if not r.ok:
-        print(f"[openrouter] stt {model} {r.status_code}: {r.text[:250]}", flush=True)
+        print(f"[openrouter-omni] {model} {r.status_code}: {r.text[:250]}", flush=True)
         r.raise_for_status()
     return (r.json()["choices"][0]["message"].get("content") or "").strip()
 
@@ -372,11 +397,17 @@ def groq_transcribe(gk: str, oai_key: str, audio_bytes: bytes, fname: str, lang:
 def transcribe_audio(gk: str, ork: str, oai_key: str, audio_bytes: bytes, fname: str, lang: str = "uz") -> str:
     if ork:
         try:
-            tr = openrouter_qwen_transcribe(ork, audio_bytes, fname, lang=lang)
+            tr = openrouter_asr_transcribe(ork, audio_bytes, fname, lang=lang)
             if tr:
                 return tr
         except Exception as e:
-            print(f"[stt] OpenRouter Qwen fallback to Groq: {e}", flush=True)
+            print(f"[stt] qwen3-asr-0.6b failed, falling back to qwen3.8-omni-flash: {e}", flush=True)
+        try:
+            tr = openrouter_omni_transcribe(ork, audio_bytes, fname, lang=lang)
+            if tr:
+                return tr
+        except Exception as e:
+            print(f"[stt] qwen3.8-omni-flash failed, falling back to Groq Whisper: {e}", flush=True)
     if gk:
         return groq_transcribe(gk, oai_key, audio_bytes, fname, lang=lang)
     raise RuntimeError("No STT API key configured.")
