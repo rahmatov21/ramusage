@@ -2,3 +2,5 @@ fastapi
 uvicorn
 requests
 edge-tts
+pymupdf
+youtube-transcript-api
