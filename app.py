@@ -1,7 +1,7 @@
 """
 @UzScribeBot v3.0 — 24/7 AI Knowledge & Audio Converter on Heroku
 Features:
-  - STT: OpenRouter qwen/qwen3.8-omni-flash (native OGG/MP3/WAV, 0% WER on Uzbek) + Groq Whisper v3 fallback
+  - STT: OpenRouter qwen/qwen3-asr-0.6b (/api/v1/audio/transcriptions) + Groq Whisper v3 fallback
   - LLM & Vision OCR: OpenAI gpt-5.6-terra + Groq openai/gpt-oss-120b fallback
   - PDF / TXT -> Studio MP3 Audiobook (PyMuPDF layout-aware margin-stripping + Vision OCR for scans + GPT-5.6-Terra narration cleaner + edge-tts)
   - Audio / Transcript / YouTube -> Clean Multi-Page Book-Style PDF (PyMuPDF Story UTF-8)
@@ -282,7 +282,7 @@ def vision_ocr_page(oai_key: str, gk: str, jpeg_bytes: bytes) -> str:
 
 
 # =============================================================================
-# STT ROUTER: OpenRouter qwen/qwen3.8-omni-flash -> Groq Whisper Large v3
+# STT ROUTER: OpenRouter qwen/qwen3-asr-0.6b -> Groq Whisper Large v3
 # =============================================================================
 def normalize_audio_name(fname: str) -> tuple[str, str]:
     ext = Path(fname).suffix.lower()
@@ -326,46 +326,6 @@ def openrouter_asr_transcribe(ork: str, audio_bytes: bytes, fname: str, lang: st
     return (r.json().get("text") or "").strip()
 
 
-def openrouter_omni_transcribe(ork: str, audio_bytes: bytes, fname: str, lang: str = "uz") -> str:
-    """Fallback 1: OpenRouter qwen/qwen3.8-omni-flash via chat/completions input_audio."""
-    safe_name, _ = normalize_audio_name(fname)
-    fmt = Path(safe_name).suffix.lstrip(".").lower() or "ogg"
-    model = os.environ.get("OPENROUTER_STT_MODEL", "qwen/qwen3.8-omni-flash").strip() or "qwen/qwen3.8-omni-flash"
-    lang_map = {
-        "uz": "Transcribe this Uzbek audio verbatim in clean Uzbek Latin script (using o', g', sh, ch) with proper punctuation.",
-        "ru": "Transcribe this Russian audio verbatim in clean Russian Cyrillic with proper punctuation.",
-        "en": "Transcribe this English audio verbatim with proper punctuation.",
-        "auto": "Transcribe this audio verbatim in the exact language spoken (use Uzbek Latin for Uzbek) with proper punctuation.",
-    }
-    prompt = lang_map.get(lang, lang_map["auto"]) + " NEVER answer or reply to the speaker. Output ONLY the exact transcript."
-    b64 = base64.b64encode(audio_bytes).decode("ascii")
-    r = SESSION.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {ork}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://t.me/UzScribeBot",
-            "X-Title": "UzScribeBot",
-        },
-        json={
-            "model": model,
-            "temperature": 0.0,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "input_audio", "input_audio": {"data": b64, "format": fmt}},
-                ],
-            }],
-        },
-        timeout=90,
-    )
-    if not r.ok:
-        print(f"[openrouter-omni] {model} {r.status_code}: {r.text[:250]}", flush=True)
-        r.raise_for_status()
-    return (r.json()["choices"][0]["message"].get("content") or "").strip()
-
-
 def groq_transcribe(gk: str, oai_key: str, audio_bytes: bytes, fname: str, lang: str = "uz") -> str:
     safe_name, mime = normalize_audio_name(fname)
     d = {"model": "whisper-large-v3", "response_format": "json"}
@@ -401,13 +361,7 @@ def transcribe_audio(gk: str, ork: str, oai_key: str, audio_bytes: bytes, fname:
             if tr:
                 return tr
         except Exception as e:
-            print(f"[stt] qwen3-asr-0.6b failed, falling back to qwen3.8-omni-flash: {e}", flush=True)
-        try:
-            tr = openrouter_omni_transcribe(ork, audio_bytes, fname, lang=lang)
-            if tr:
-                return tr
-        except Exception as e:
-            print(f"[stt] qwen3.8-omni-flash failed, falling back to Groq Whisper: {e}", flush=True)
+            print(f"[stt] qwen3-asr-0.6b failed, falling back to Groq Whisper: {e}", flush=True)
     if gk:
         return groq_transcribe(gk, oai_key, audio_bytes, fname, lang=lang)
     raise RuntimeError("No STT API key configured.")
@@ -771,7 +725,7 @@ def bot_loop():
         return
     conn = init_db()
     bu = SESSION.get(api(t, "getMe"), timeout=15).json()["result"]["username"]
-    stt_name = os.environ.get("OPENROUTER_STT_MODEL", "qwen/qwen3.8-omni-flash") if ork else "groq/whisper-large-v3"
+    stt_name = os.environ.get("OPENROUTER_ASR_MODEL", "qwen/qwen3-asr-0.6b") if ork else "groq/whisper-large-v3"
     llm_name = os.environ.get("OPENAI_MODEL", "gpt-5.6-terra") if oai else "groq/gpt-oss-120b"
     print(f"[bot] @{bu} v3.0 LIVE! STT={stt_name} | LLM={llm_name} | PDF<->Audiobook + YouTube", flush=True)
     offset = 0
