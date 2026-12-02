@@ -1,10 +1,9 @@
 """
 @UzScribeBot — 24/7 Cloud Bot on Render Free Tier (~45 MB RAM)
 Features:
-  - Groq Whisper Large v3 transcription (UZ / RU / EN / Auto) + 120B Uzbek Latin reconstructor
-  - 1-Tap inline buttons under every transcript: [Summarize] [-> EN] [-> RU] [-> UZ]
-  - Cloud /tts & /tts_m neural voices (UZ / RU / EN) via edge-tts + optional LOCAL_TTS_URL hook
-  - Native Telegram Stars (XTR) billing + viral /invite + rich /admin user dashboard
+  - Speech-to-Text (STT): Groq Whisper Large v3 (UZ / RU / EN) + 120B Uzbek Latin cleanup
+  - Text-to-Speech (TTS): /tts & /tts_m neural voices (UZ / RU / EN) via edge-tts + AI typo/punctuation fixer
+  - Native Telegram Stars (XTR) billing + /invite + /admin dashboard
 """
 
 import asyncio
@@ -14,7 +13,6 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.parse import quote
 
 import edge_tts
 import requests
@@ -25,17 +23,23 @@ from fastapi.responses import HTMLResponse, JSONResponse
 DB_PATH = Path(__file__).resolve().parent / "scribe_users.db"
 FREE_DAILY_LIMIT, REFERRAL_BONUS = 5, 10
 
+LANG_LABELS = {
+    "uz": "O'zbek (UZ)",
+    "ru": "Русский (RU)",
+    "en": "English (EN)",
+}
+
 PACKS = {
     "pack_100": {
         "title": "100 Audio Credits",
-        "description": "100 fast voice transcriptions, summaries & translations (never expire).",
+        "description": "100 fast voice-to-text & text-to-voice conversions (never expire).",
         "stars": 50,
         "credits": 100,
         "pro_days": 0,
     },
     "pro_30d": {
         "title": "Pro Unlimited (30 Days)",
-        "description": "Unlimited voice-to-text, AI summaries & translations for 30 days.",
+        "description": "Unlimited voice-to-text & text-to-voice for 30 days.",
         "stars": 150,
         "credits": 0,
         "pro_days": 30,
@@ -58,17 +62,7 @@ def init_db() -> sqlite3.Connection:
             free_date TEXT, free_used INTEGER DEFAULT 0, paid_credits INTEGER DEFAULT 0,
             pro_until TEXT, referred_by INTEGER, referrals INTEGER DEFAULT 0,
             total_uses INTEGER DEFAULT 0, stars_spent INTEGER DEFAULT 0,
-            lang TEXT DEFAULT 'uz', created_at TEXT
-        )
-        """
-    )
-    c.execute(
-        """
-        CREATE TABLE IF NOT EXISTS transcripts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            text TEXT,
-            created_at TEXT
+            lang TEXT DEFAULT '', created_at TEXT
         )
         """
     )
@@ -99,28 +93,40 @@ def lang_kb() -> dict:
     return {
         "inline_keyboard": [
             [{"text": "O'zbek (UZ)", "callback_data": "lang:uz"}, {"text": "Русский (RU)", "callback_data": "lang:ru"}],
-            [{"text": "English (EN)", "callback_data": "lang:en"}, {"text": "Auto", "callback_data": "lang:auto"}],
+            [{"text": "English (EN)", "callback_data": "lang:en"}],
         ]
     }
 
 
-def transcript_kb(tid: int, bot_u: str, uid: int, include_share: bool) -> dict:
-    rows = [
-        [
-            {"text": "Summarize", "callback_data": f"act:sum:{tid}"},
-            {"text": "-> EN", "callback_data": f"act:en:{tid}"},
-            {"text": "-> RU", "callback_data": f"act:ru:{tid}"},
-            {"text": "-> UZ", "callback_data": f"act:uz:{tid}"},
-        ]
-    ]
-    if include_share:
-        link = f"https://t.me/{bot_u}?start=ref_{uid}"
-        txt = "Ovozli xabarlarni 1 soniyada matnga aylantiruvchi + tarjima qiluvchi AI bot!"
-        rows.append([{"text": "Share with a Friend (+10 Free Credits)", "url": f"https://t.me/share/url?url={quote(link)}&text={quote(txt)}"}])
-    return {"inline_keyboard": rows}
+def consume_credit(conn: sqlite3.Connection, uid: int, today: str) -> str | None:
+    row = conn.execute(
+        "SELECT free_date, free_used, paid_credits, pro_until FROM users WHERE user_id = ?",
+        (uid,),
+    ).fetchone()
+    if not row:
+        return None
+    fdate, fu, pc, pu = row
+    if fdate != today:
+        fu = 0
+        conn.execute("UPDATE users SET free_date = ?, free_used = 0 WHERE user_id = ?", (today, uid))
+    pro = bool(pu and datetime.fromisoformat(pu) > datetime.now())
+    if pro:
+        conn.execute("UPDATE users SET total_uses = total_uses + 1 WHERE user_id = ?", (uid,))
+        tier = "pro"
+    elif fu < FREE_DAILY_LIMIT:
+        conn.execute("UPDATE users SET free_used = free_used + 1, total_uses = total_uses + 1 WHERE user_id = ?", (uid,))
+        tier = "free"
+    elif pc > 0:
+        conn.execute("UPDATE users SET paid_credits = paid_credits - 1, total_uses = total_uses + 1 WHERE user_id = ?", (uid,))
+        tier = "paid"
+    else:
+        conn.commit()
+        return None
+    conn.commit()
+    return tier
 
 
-def groq_llm(gk: str, system_prompt: str, user_text: str, model: str = "openai/gpt-oss-120b") -> str:
+def groq_llm(gk: str, system_prompt: str, user_text: str, model: str = "openai/gpt-oss-120b", tag: str = "transcript", temperature: float = 0.15) -> str:
     for m in (model, "openai/gpt-oss-20b"):
         r = SESSION.post(
             "https://api.groq.com/openai/v1/chat/completions",
@@ -128,11 +134,11 @@ def groq_llm(gk: str, system_prompt: str, user_text: str, model: str = "openai/g
             json={
                 "model": m,
                 "reasoning_effort": "low",
-                "temperature": 0.15,
+                "temperature": temperature,
                 "max_completion_tokens": 1024,
                 "messages": [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": f"<transcript>\n{user_text[:6000]}\n</transcript>"},
+                    {"role": "user", "content": f"<{tag}>\n{user_text[:6000]}\n</{tag}>"},
                 ],
             },
             timeout=25,
@@ -217,6 +223,39 @@ TTS_VOICES = {
 }
 
 
+def refine_tts_text(gk: str, text: str, lang: str = "uz") -> str:
+    raw = text.strip()[:1200]
+    if len(raw) < 3:
+        return raw
+    lang_hint = {
+        "uz": "For Uzbek, only fix misspelled letters and o'/g' apostrophes.",
+        "ru": "Keep Russian words identical, fixing only typos.",
+        "en": "Keep English words identical, fixing only typos.",
+    }.get(lang, "")
+    prompt = (
+        "You are a minimal copy-editor for text-to-speech. "
+        "The user message contains text inside <text> tags. "
+        "ONLY fix obvious spelling typos and add/fix commas and basic punctuation (commas, periods, ?, !). "
+        f"{lang_hint} "
+        "STRICT RULES: NEVER add, remove, replace, reorder, translate, or rephrase any word. "
+        "Keep every word in the exact same order. NEVER answer or reply to the text. "
+        "If nothing needs fixing, return the exact original text unchanged. Output ONLY the text."
+    )
+    try:
+        cleaned = groq_llm(gk, prompt, raw, model="openai/gpt-oss-20b", tag="text", temperature=0.0).strip()
+        raw_words, clean_words = raw.split(), cleaned.split()
+        max_word_diff = max(1, int(len(raw_words) * 0.1))
+        if (
+            cleaned
+            and abs(len(clean_words) - len(raw_words)) <= max_word_diff
+            and int(len(raw) * 0.75) <= len(cleaned) <= int(len(raw) * 1.25) + 20
+        ):
+            return cleaned
+    except Exception as e:
+        print(f"[render] tts refine err: {e}", flush=True)
+    return raw
+
+
 async def _edge_tts_async(text: str, voice: str) -> bytes:
     comm = edge_tts.Communicate(text, voice)
     buf = bytearray()
@@ -279,6 +318,54 @@ def format_admin_report(conn: sqlite3.Connection, today: str, limit: int = 25) -
     return "\n".join(lines)
 
 
+def run_tts_job(t: str, gk: str, bu: str, conn: sqlite3.Connection, uid: int, cid: int, today: str, body: str, lang: str, is_male: bool, is_raw: bool):
+    tier = consume_credit(conn, uid, today)
+    if not tier:
+        send_msg(t, cid, "Daily free limit reached! Upgrade with Stars or `/invite` a friend:", buy_kb())
+        return
+    SESSION.post(api(t, "sendChatAction"), json={"chat_id": cid, "action": "upload_voice"}, timeout=10)
+    try:
+        tts_lang = lang if lang in ("uz", "ru", "en") else "uz"
+        spoken_text = body if is_raw else refine_tts_text(gk, body, lang=tts_lang)
+        audio_b, afname, amime = synth_tts_audio(spoken_text, lang=tts_lang, male=is_male)
+        SESSION.post(
+            api(t, "sendAudio"),
+            data={"chat_id": cid, "title": "UzScribe AI Voice", "performer": f"@{bu}", "caption": spoken_text[:200]},
+            files={"audio": (afname, audio_b, amime)},
+            timeout=45,
+        )
+    except Exception as e:
+        print(f"[render] tts err: {e}", flush=True)
+        send_msg(t, cid, "TTS generation error — please try again.")
+
+
+def run_stt_job(t: str, gk: str, bu: str, conn: sqlite3.Connection, uid: int, cid: int, today: str, file_id: str, lang: str):
+    tier = consume_credit(conn, uid, today)
+    if not tier:
+        send_msg(t, cid, "Daily free limit reached! Upgrade with Stars or `/invite` a friend:", buy_kb())
+        return
+    SESSION.post(api(t, "sendChatAction"), json={"chat_id": cid, "action": "typing"}, timeout=10)
+    try:
+        fp = SESSION.get(api(t, "getFile"), params={"file_id": file_id}, timeout=20).json()["result"]["file_path"]
+        ab = SESSION.get(f"https://api.telegram.org/file/bot{t}/{fp}", timeout=60).content
+        tr = groq_transcribe(gk, ab, Path(fp).name or "voice.ogg", lang=lang)
+        if not tr:
+            send_msg(t, cid, "Could not detect speech in that audio.")
+        elif len(tr) > 3500:
+            SESSION.post(
+                api(t, "sendDocument"),
+                data={"chat_id": cid, "caption": f"Full transcript ({len(tr):,} chars) — @{bu}"},
+                files={"document": ("transcript.txt", tr.encode("utf-8"))},
+                timeout=60,
+            )
+        else:
+            footer = f"\n\n_Transcribed by @{bu}_" if tier == "free" else ""
+            send_msg(t, cid, f"{tr}{footer}")
+    except Exception as e:
+        print(f"[render] err: {e}", flush=True)
+        send_msg(t, cid, "Transcription error — please try again.")
+
+
 def bot_loop():
     t = os.environ.get("SCRIBE_BOT_TOKEN", "").strip()
     gk = os.environ.get("GROQ_API_KEY", "").strip()
@@ -288,8 +375,9 @@ def bot_loop():
         return
     conn = init_db()
     bu = SESSION.get(api(t, "getMe"), timeout=15).json()["result"]["username"]
-    print(f"[render] @{bu} 24/7 cloud bot live (/tts + /admin + 120B STT)!", flush=True)
+    print(f"[render] @{bu} 24/7 cloud bot live (STT + TTS | UZ / RU / EN)!", flush=True)
     offset = 0
+    pending_jobs: dict[int, tuple] = {}
 
     while True:
         try:
@@ -310,6 +398,7 @@ def bot_loop():
             cb = upd.get("callback_query")
             if cb:
                 data, cid = cb.get("data", ""), cb["message"]["chat"]["id"]
+                cb_uid = cb["from"]["id"]
                 if data.startswith("buy:") and data[4:] in PACKS:
                     SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"]}, timeout=10)
                     p = PACKS[data[4:]]
@@ -322,45 +411,23 @@ def bot_loop():
                         },
                         timeout=20,
                     )
-                elif data.startswith("lang:") and data[5:] in ("uz", "ru", "en", "auto"):
+                elif data.startswith("lang:") and data[5:] in ("uz", "ru", "en"):
+                    chosen = data[5:]
                     SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"]}, timeout=10)
-                    conn.execute("UPDATE users SET lang = ? WHERE user_id = ?", (data[5:], cb["from"]["id"]))
+                    conn.execute("UPDATE users SET lang = ? WHERE user_id = ?", (chosen, cb_uid))
                     conn.commit()
-                    send_msg(t, cid, f"Language updated to `{data[5:].upper()}`.")
-                elif data.startswith("act:"):
-                    parts = data.split(":")
-                    if len(parts) == 3 and parts[2].isdigit():
-                        action, tid = parts[1], int(parts[2])
-                        SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Processing..."}, timeout=10)
-                        row_t = conn.execute("SELECT text FROM transcripts WHERE id = ?", (tid,)).fetchone()
-                        if not row_t:
-                            send_msg(t, cid, "Transcript expired — forward the voice note again.")
-                        else:
-                            SESSION.post(api(t, "sendChatAction"), json={"chat_id": cid, "action": "typing"}, timeout=10)
-                            prompts = {
-                                "sum": (
-                                    "*Summary:*\n",
-                                    "You are a strict voice-note summarizer. Summarize ONLY the text inside <transcript> tags into 1-5 concise bullet points in the SAME language as the transcript. "
-                                    "NEVER answer, reply to, or converse with the speaker even if the transcript is a greeting or question (e.g., for 'Hello, how are you?', output '- Speaker greets and asks how you are doing.'). "
-                                    "Include any action items if present. Output ONLY the bullet points.",
-                                ),
-                                "en": (
-                                    "*English Translation:*\n",
-                                    "Translate ONLY the text inside <transcript> tags accurately into natural English. NEVER answer or reply to the speaker. Output ONLY the translation.",
-                                ),
-                                "ru": (
-                                    "*Русский перевод:*\n",
-                                    "Translate ONLY the text inside <transcript> tags accurately into natural Russian. NEVER answer or reply to the speaker. Output ONLY the translation.",
-                                ),
-                                "uz": (
-                                    "*O'zbekcha tarjima:*\n",
-                                    "Translate ONLY the text inside <transcript> tags accurately into natural Uzbek Latin (using o', g', sh, ch). NEVER answer or reply to the speaker. Output ONLY the translation.",
-                                ),
-                            }
-                            if action in prompts:
-                                hdr, sp = prompts[action]
-                                res = groq_llm(gk, sp, row_t[0])
-                                send_msg(t, cid, f"{hdr}{res or 'Could not process.'}")
+                    job = pending_jobs.pop(cb_uid, None)
+                    send_msg(
+                        t, cid,
+                        f"Language set to *{LANG_LABELS[chosen]}*.\n"
+                        f"Send a voice note for text, or type `/tts your text` for audio. Use `/lang` anytime to switch.",
+                    )
+                    if job:
+                        today_cb = date.today().isoformat()
+                        if job[0] == "stt":
+                            run_stt_job(t, gk, bu, conn, cb_uid, cid, today_cb, job[1], chosen)
+                        elif job[0] == "tts":
+                            run_tts_job(t, gk, bu, conn, cb_uid, cid, today_cb, job[1], chosen, job[2], job[3])
                 continue
 
             msg = upd.get("message")
@@ -378,11 +445,11 @@ def bot_loop():
                         bonus = REFERRAL_BONUS
                         conn.execute("UPDATE users SET paid_credits = paid_credits + ?, referrals = referrals + 1 WHERE user_id = ?", (REFERRAL_BONUS, ref_by))
                 conn.execute(
-                    "INSERT INTO users (user_id, username, first_name, free_date, free_used, paid_credits, referred_by, created_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)",
+                    "INSERT INTO users (user_id, username, first_name, free_date, free_used, paid_credits, referred_by, lang, created_at) VALUES (?, ?, ?, ?, 0, ?, ?, '', ?)",
                     (uid, uname, fname, today, bonus, ref_by, datetime.now().isoformat(timespec="seconds")),
                 )
                 conn.commit()
-                row = (today, 0, bonus, None, 0, "uz")
+                row = (today, 0, bonus, None, 0, "")
             elif row[0] != today:
                 conn.execute("UPDATE users SET free_date = ?, free_used = 0, username = ?, first_name = ? WHERE user_id = ?", (today, uname, fname, uid))
                 conn.commit()
@@ -390,7 +457,9 @@ def bot_loop():
             else:
                 conn.execute("UPDATE users SET username = ?, first_name = ? WHERE user_id = ?", (uname, fname, uid))
                 conn.commit()
-            fu, pc, pu, refs, ulang = row[1], row[2], row[3], row[4], row[5] or "uz"
+            fu, pc, pu, refs, ulang = row[1], row[2], row[3], row[4], (row[5] or "")
+            if ulang not in ("uz", "ru", "en"):
+                ulang = ""
             pro = bool(pu and datetime.fromisoformat(pu) > datetime.now())
 
             if msg.get("successful_payment"):
@@ -411,18 +480,20 @@ def bot_loop():
             if txt.startswith("/start"):
                 send_msg(
                     t, cid,
-                    f"*Welcome to @{bu}!* (24/7 Cloud)\n\n"
-                    f"Forward any voice note, audio, or video note (UZ / RU / EN) -> instant transcript + 1-tap *Summarize* & *Translate (UZ/EN/RU)*!\n\n"
-                    f"- `/tts <text>` natural AI voice (female) | `/tts_m <text>` (male)\n"
-                    f"- Free: `{FREE_DAILY_LIMIT}/day`\n"
-                    f"- `/lang` switch language\n"
-                    f"- `/invite` +{REFERRAL_BONUS} free credits/friend\n"
-                    f"- `/buy` Telegram Stars packs",
-                    buy_kb(),
+                    f"*Welcome to @{bu}!*\n\n"
+                    f"I convert *Voice to Text* and *Text to Voice* in *O'zbek*, *Русский*, and *English*.\n\n"
+                    f"*How to use:*\n"
+                    f"1. *Voice -> Text:* Just send or forward any voice message, audio, or video note.\n"
+                    f"2. *Text -> Voice:* Send `/tts your text` (female voice) or `/tts_m your text` (male voice).\n"
+                    f"   _(Typos & punctuation are fixed automatically. Use `/tts_raw` for exact text.)_\n\n"
+                    f"*Commands:* `/lang` switch language | `/balance` credits (`{FREE_DAILY_LIMIT}/day` free) | `/invite` | `/buy`\n\n"
+                    f"*First, which language do you want to use?*",
+                    lang_kb(),
                 )
                 continue
             if txt.startswith("/lang"):
-                send_msg(t, cid, f"Current language: `{ulang.upper()}`", lang_kb())
+                cur_label = LANG_LABELS.get(ulang, "Not selected")
+                send_msg(t, cid, f"Current language: *{cur_label}*\nChoose your language:", lang_kb())
                 continue
             if txt.startswith("/buy"):
                 send_msg(t, cid, "*Upgrade with Telegram Stars:*", buy_kb())
@@ -438,80 +509,27 @@ def bot_loop():
                 send_msg(t, cid, format_admin_report(conn, today, limit=lim))
                 continue
             if txt.startswith("/tts"):
-                is_male = txt.startswith("/tts_m")
+                cmd = txt.split(None, 1)[0].lower()
+                is_male = cmd.startswith("/tts_m")
+                is_raw = cmd.startswith("/tts_raw")
                 body = txt.split(None, 1)[1].strip() if " " in txt else ""
                 if not body:
-                    send_msg(t, cid, "Usage: `/tts Assalomu alaykum!` (or `/tts_m` for male voice)")
+                    send_msg(t, cid, "Usage: `/tts Assalomu alaykum!` (`/tts_m` male, `/tts_raw` exact text)")
                     continue
-                if pro:
-                    conn.execute("UPDATE users SET total_uses = total_uses + 1 WHERE user_id = ?", (uid,))
-                elif fu < FREE_DAILY_LIMIT:
-                    conn.execute("UPDATE users SET free_used = free_used + 1, total_uses = total_uses + 1 WHERE user_id = ?", (uid,))
-                elif pc > 0:
-                    conn.execute("UPDATE users SET paid_credits = paid_credits - 1, total_uses = total_uses + 1 WHERE user_id = ?", (uid,))
-                else:
-                    send_msg(t, cid, "Daily free limit reached! Upgrade with Stars or `/invite` a friend:", buy_kb())
+                if not ulang:
+                    pending_jobs[uid] = ("tts", body, is_male, is_raw)
+                    send_msg(t, cid, "Which language is this text in? Choose below:", lang_kb())
                     continue
-                conn.commit()
-                SESSION.post(api(t, "sendChatAction"), json={"chat_id": cid, "action": "upload_voice"}, timeout=10)
-                try:
-                    tts_lang = ulang if ulang in ("uz", "ru", "en") else "uz"
-                    audio_b, afname, amime = synth_tts_audio(body, lang=tts_lang, male=is_male)
-                    SESSION.post(
-                        api(t, "sendAudio"),
-                        data={"chat_id": cid, "title": "UzScribe AI Voice", "performer": f"@{bu}", "caption": body[:200]},
-                        files={"audio": (afname, audio_b, amime)},
-                        timeout=45,
-                    )
-                except Exception as e:
-                    print(f"[render] tts err: {e}", flush=True)
-                    send_msg(t, cid, "TTS generation error — please try again.")
+                run_tts_job(t, gk, bu, conn, uid, cid, today, body, ulang, is_male, is_raw)
                 continue
 
             media = msg.get("voice") or msg.get("audio") or msg.get("video_note")
             if media:
-                if pro:
-                    tier = "pro"
-                    conn.execute("UPDATE users SET total_uses = total_uses + 1 WHERE user_id = ?", (uid,))
-                elif fu < FREE_DAILY_LIMIT:
-                    tier = "free"
-                    conn.execute("UPDATE users SET free_used = free_used + 1, total_uses = total_uses + 1 WHERE user_id = ?", (uid,))
-                elif pc > 0:
-                    tier = "paid"
-                    conn.execute("UPDATE users SET paid_credits = paid_credits - 1, total_uses = total_uses + 1 WHERE user_id = ?", (uid,))
-                else:
-                    send_msg(t, cid, "Daily free limit reached! Upgrade with Stars or `/invite` a friend:", buy_kb())
+                if not ulang:
+                    pending_jobs[uid] = ("stt", media["file_id"])
+                    send_msg(t, cid, "Which language is this audio in? Choose below:", lang_kb())
                     continue
-                conn.commit()
-                SESSION.post(api(t, "sendChatAction"), json={"chat_id": cid, "action": "typing"}, timeout=10)
-                try:
-                    fp = SESSION.get(api(t, "getFile"), params={"file_id": media["file_id"]}, timeout=20).json()["result"]["file_path"]
-                    ab = SESSION.get(f"https://api.telegram.org/file/bot{t}/{fp}", timeout=60).content
-                    tr = groq_transcribe(gk, ab, Path(fp).name or "voice.ogg", lang=ulang)
-                    if not tr:
-                        send_msg(t, cid, "Could not detect speech in that audio.")
-                    else:
-                        cur = conn.execute(
-                            "INSERT INTO transcripts (user_id, text, created_at) VALUES (?, ?, ?)",
-                            (uid, tr, datetime.now().isoformat(timespec="seconds")),
-                        )
-                        tid = cur.lastrowid
-                        conn.commit()
-                        kb = transcript_kb(tid, bu, uid, include_share=(tier == "free"))
-                        if len(tr) > 3500:
-                            SESSION.post(
-                                api(t, "sendDocument"),
-                                data={"chat_id": cid, "caption": f"Full transcript ({len(tr):,} chars) — @{bu}"},
-                                files={"document": ("transcript.txt", tr.encode("utf-8"))},
-                                timeout=60,
-                            )
-                            send_msg(t, cid, "Tap below to summarize or translate:", kb)
-                        else:
-                            footer = f"\n\n_Transcribed by @{bu}_" if tier == "free" else ""
-                            send_msg(t, cid, f"{tr}{footer}", kb)
-                except Exception as e:
-                    print(f"[render] err: {e}", flush=True)
-                    send_msg(t, cid, "Transcription error — please try again.")
+                run_stt_job(t, gk, bu, conn, uid, cid, today, media["file_id"], ulang)
 
 
 web_app = FastAPI(title="UzScribeBot 24/7 Cloud")
