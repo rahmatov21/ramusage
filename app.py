@@ -11,6 +11,7 @@ import csv
 import html
 import io
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -343,8 +344,9 @@ def refine_tts_text(gk: str, text: str, lang: str = "uz") -> str:
         ),
         "ru": (
             "The text is Russian. Fix Russian typos, capitalization, and add natural commas, periods, "
-            "and question/exclamation marks for speech. "
-            "Example: 'привт как дила я дома' -> 'Привет, как дела? Я дома.'"
+            "and question/exclamation marks for speech. If the Russian text is written in Latin letters (translit), "
+            "convert it to proper Russian Cyrillic so the Russian voice pronounces it naturally. "
+            "Example: 'privet kak dela vsyo normalno' -> 'Привет, как дела? Всё нормально?'"
         ),
         "en": (
             "The text is English. Fix English typos, capitalization, and add natural commas, periods, "
@@ -364,9 +366,9 @@ def refine_tts_text(gk: str, text: str, lang: str = "uz") -> str:
     )
     try:
         cleaned = groq_llm(gk, prompt, raw, model="openai/gpt-oss-120b", tag="text", temperature=0.0).strip()
-        for wrapper in ("<text>", "</text>"):
-            cleaned = cleaned.replace(wrapper, "")
-        cleaned = cleaned.strip().strip('"').strip("'")
+        cleaned = re.sub(r"</?(?:text|transcript|output)\b[^>]*>", "", cleaned, flags=re.IGNORECASE).strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+            cleaned = cleaned[1:-1].strip()
         raw_words, clean_words = raw.split(), cleaned.split()
         max_word_diff = max(2, int(len(raw_words) * 0.25))
         if (
