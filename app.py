@@ -7,11 +7,14 @@ Features:
 """
 
 import asyncio
+import csv
+import html
+import io
 import os
 import sqlite3
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import edge_tts
@@ -21,12 +24,58 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 
 DB_PATH = Path(__file__).resolve().parent / "scribe_users.db"
-FREE_DAILY_LIMIT, REFERRAL_BONUS = 5, 10
+FREE_DAILY_LIMIT, REFERRAL_BONUS = 10, 10
+UZ_TZ = timezone(timedelta(hours=5))
+BOT_STARTED_AT = time.time()
+
+
+def now_uz() -> datetime:
+    return datetime.now(UZ_TZ).replace(tzinfo=None)
+
+
+def today_uz() -> str:
+    return now_uz().date().isoformat()
 
 LANG_LABELS = {
-    "uz": "O'zbek (UZ)",
-    "ru": "Русский (RU)",
-    "en": "English (EN)",
+    "uz": "🇺🇿 O'zbek (UZ)",
+    "ru": "🇷🇺 Русский (RU)",
+    "en": "🇬🇧 English (EN)",
+}
+
+LANG_READY_MSG = {
+    "uz": (
+        "✅ <b>Til tanlandi: O'zbek (UZ)</b>\n\n"
+        "<b>Qanday ishlatish kerak? (2 ta oddiy usul):</b>\n\n"
+        "1️⃣ <b>Ovozni matnga aylantirish:</b>\n"
+        "Menga istalgan ovozli xabar, audio yoki yumaloq video yuboring (yoki forward qiling) — 1 soniyada toza matn olasiz!\n\n"
+        "2️⃣ <b>Matnni ovozga aylantirish:</b>\n"
+        "• Ayol ovozi: <code>/tts Assalomu alaykum, bugun ob-havo juda yaxshi!</code>\n"
+        "• Erkak ovozi: <code>/tts_m Assalomu alaykum, bugun ob-havo juda yaxshi!</code>\n"
+        "<i>(Imlo xatolari va vergullar avtomatik to'g'rilanadi.)</i>\n\n"
+        "🎁 Har kuni <b>10 ta bepul</b> foydalanish • Tilni almashtirish: /lang"
+    ),
+    "ru": (
+        "✅ <b>Язык выбран: Русский (RU)</b>\n\n"
+        "<b>Как пользоваться? (2 простых способа):</b>\n\n"
+        "1️⃣ <b>Голос в текст:</b>\n"
+        "Отправьте или перешлите мне любое голосовое, аудио или видеокружок — получите чистый текст за 1 секунду!\n\n"
+        "2️⃣ <b>Текст в голос:</b>\n"
+        "• Женский голос: <code>/tts Привет! Как твои дела сегодня?</code>\n"
+        "• Мужской голос: <code>/tts_m Привет! Как твои дела сегодня?</code>\n"
+        "<i>(Опечатки и запятые исправляются автоматически.)</i>\n\n"
+        "🎁 <b>10 бесплатных</b> использований каждый день • Сменить язык: /lang"
+    ),
+    "en": (
+        "✅ <b>Language set: English (EN)</b>\n\n"
+        "<b>How to use (2 simple ways):</b>\n\n"
+        "1️⃣ <b>Voice → Text:</b>\n"
+        "Send or forward any voice message, audio, or video circle — get clean text in 1 second!\n\n"
+        "2️⃣ <b>Text → Voice:</b>\n"
+        "• Female voice: <code>/tts Hello! How are you doing today?</code>\n"
+        "• Male voice: <code>/tts_m Hello! How are you doing today?</code>\n"
+        "<i>(Typos and commas are fixed automatically.)</i>\n\n"
+        "🎁 <b>10 free</b> uses every day • Switch language: /lang"
+    ),
 }
 
 PACKS = {
@@ -62,22 +111,36 @@ def init_db() -> sqlite3.Connection:
             free_date TEXT, free_used INTEGER DEFAULT 0, paid_credits INTEGER DEFAULT 0,
             pro_until TEXT, referred_by INTEGER, referrals INTEGER DEFAULT 0,
             total_uses INTEGER DEFAULT 0, stars_spent INTEGER DEFAULT 0,
-            lang TEXT DEFAULT '', created_at TEXT
+            lang TEXT DEFAULT '', created_at TEXT,
+            last_active TEXT, stt_uses INTEGER DEFAULT 0, tts_uses INTEGER DEFAULT 0
         )
         """
     )
+    for col_def in ("last_active TEXT", "stt_uses INTEGER DEFAULT 0", "tts_uses INTEGER DEFAULT 0"):
+        try:
+            c.execute(f"ALTER TABLE users ADD COLUMN {col_def}")
+        except sqlite3.OperationalError:
+            pass
     c.commit()
     return c
 
 
-def send_msg(t: str, cid: int, txt: str, rm: dict | None = None):
-    p = {"chat_id": cid, "text": txt[:4000], "parse_mode": "Markdown"}
+def send_msg(t: str, cid: int, txt: str, rm: dict | None = None, parse_mode: str = "Markdown") -> bool:
+    p = {"chat_id": cid, "text": txt[:4000], "parse_mode": parse_mode}
     if rm:
         p["reply_markup"] = rm
     r = SESSION.post(api(t, "sendMessage"), json=p, timeout=20).json()
     if not r.get("ok"):
         p.pop("parse_mode", None)
-        SESSION.post(api(t, "sendMessage"), json=p, timeout=20)
+        r = SESSION.post(api(t, "sendMessage"), json=p, timeout=20).json()
+    return bool(r.get("ok"))
+
+
+def edit_msg(t: str, cid: int, mid: int, txt: str, rm: dict | None = None, parse_mode: str = "HTML"):
+    p = {"chat_id": cid, "message_id": mid, "text": txt[:4000], "parse_mode": parse_mode}
+    if rm:
+        p["reply_markup"] = rm
+    SESSION.post(api(t, "editMessageText"), json=p, timeout=20)
 
 
 def buy_kb() -> dict:
@@ -92,13 +155,13 @@ def buy_kb() -> dict:
 def lang_kb() -> dict:
     return {
         "inline_keyboard": [
-            [{"text": "O'zbek (UZ)", "callback_data": "lang:uz"}, {"text": "Русский (RU)", "callback_data": "lang:ru"}],
-            [{"text": "English (EN)", "callback_data": "lang:en"}],
+            [{"text": "🇺🇿 O'zbek (UZ)", "callback_data": "lang:uz"}, {"text": "🇷🇺 Русский (RU)", "callback_data": "lang:ru"}],
+            [{"text": "🇬🇧 English (EN)", "callback_data": "lang:en"}],
         ]
     }
 
 
-def consume_credit(conn: sqlite3.Connection, uid: int, today: str) -> str | None:
+def consume_credit(conn: sqlite3.Connection, uid: int, today: str, kind: str = "stt") -> str | None:
     row = conn.execute(
         "SELECT free_date, free_used, paid_credits, pro_until FROM users WHERE user_id = ?",
         (uid,),
@@ -109,15 +172,27 @@ def consume_credit(conn: sqlite3.Connection, uid: int, today: str) -> str | None
     if fdate != today:
         fu = 0
         conn.execute("UPDATE users SET free_date = ?, free_used = 0 WHERE user_id = ?", (today, uid))
-    pro = bool(pu and datetime.fromisoformat(pu) > datetime.now())
+    now_dt = now_uz()
+    now_iso = now_dt.isoformat(timespec="seconds")
+    pro = bool(pu and datetime.fromisoformat(pu) > now_dt)
+    kind_col = "tts_uses" if kind == "tts" else "stt_uses"
     if pro:
-        conn.execute("UPDATE users SET total_uses = total_uses + 1 WHERE user_id = ?", (uid,))
+        conn.execute(
+            f"UPDATE users SET total_uses = total_uses + 1, {kind_col} = COALESCE({kind_col}, 0) + 1, last_active = ? WHERE user_id = ?",
+            (now_iso, uid),
+        )
         tier = "pro"
     elif fu < FREE_DAILY_LIMIT:
-        conn.execute("UPDATE users SET free_used = free_used + 1, total_uses = total_uses + 1 WHERE user_id = ?", (uid,))
+        conn.execute(
+            f"UPDATE users SET free_used = free_used + 1, total_uses = total_uses + 1, {kind_col} = COALESCE({kind_col}, 0) + 1, last_active = ? WHERE user_id = ?",
+            (now_iso, uid),
+        )
         tier = "free"
     elif pc > 0:
-        conn.execute("UPDATE users SET paid_credits = paid_credits - 1, total_uses = total_uses + 1 WHERE user_id = ?", (uid,))
+        conn.execute(
+            f"UPDATE users SET paid_credits = paid_credits - 1, total_uses = total_uses + 1, {kind_col} = COALESCE({kind_col}, 0) + 1, last_active = ? WHERE user_id = ?",
+            (now_iso, uid),
+        )
         tier = "paid"
     else:
         conn.commit()
@@ -281,45 +356,178 @@ def synth_tts_audio(text: str, lang: str = "uz", male: bool = False) -> tuple[by
     return mp3_bytes, "uzscribe_tts.mp3", "audio/mpeg"
 
 
-def format_admin_report(conn: sqlite3.Connection, today: str, limit: int = 25) -> str:
-    uc, jc, sc, rc = conn.execute(
-        "SELECT COUNT(*), COALESCE(SUM(total_uses),0), COALESCE(SUM(stars_spent),0), COALESCE(SUM(referrals),0) FROM users"
+def admin_dashboard_kb() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "🏆 Top Users", "callback_data": "adm:top:1"}, {"text": "🆕 Newest Users", "callback_data": "adm:new:1"}],
+            [{"text": "📥 Export All CSV", "callback_data": "adm:csv"}, {"text": "🔄 Refresh", "callback_data": "adm:dash"}],
+        ]
+    }
+
+
+def _format_uptime() -> str:
+    secs = max(0, int(time.time() - BOT_STARTED_AT))
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m, _ = divmod(rem, 60)
+    parts = []
+    if d:
+        parts.append(f"{d}d")
+    if h or d:
+        parts.append(f"{h}h")
+    parts.append(f"{m}m")
+    return " ".join(parts)
+
+
+def format_admin_dashboard(conn: sqlite3.Connection, today: str) -> str:
+    now_dt = now_uz()
+    now_iso = now_dt.isoformat(timespec="seconds")
+    uc, jc, stt_c, tts_c, sc, rc = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(total_uses),0), COALESCE(SUM(stt_uses),0), COALESCE(SUM(tts_uses),0), COALESCE(SUM(stars_spent),0), COALESCE(SUM(referrals),0) FROM users"
     ).fetchone()
-    active_today = conn.execute("SELECT COUNT(*) FROM users WHERE free_date = ? AND free_used > 0", (today,)).fetchone()[0]
-    now_iso = datetime.now().isoformat(timespec="seconds")
-    pro_cnt = conn.execute("SELECT COUNT(*) FROM users WHERE pro_until IS NOT NULL AND pro_until > ?", (now_iso,)).fetchone()[0]
+    active_today = conn.execute(
+        "SELECT COUNT(*) FROM users WHERE substr(COALESCE(last_active, ''), 1, 10) = ? OR (free_date = ? AND free_used > 0)",
+        (today, today),
+    ).fetchone()[0]
+    new_today = conn.execute(
+        "SELECT COUNT(*) FROM users WHERE substr(COALESCE(created_at, ''), 1, 10) = ?",
+        (today,),
+    ).fetchone()[0]
+    pro_cnt = conn.execute(
+        "SELECT COUNT(*) FROM users WHERE pro_until IS NOT NULL AND pro_until > ?",
+        (now_iso,),
+    ).fetchone()[0]
+    lang_rows = conn.execute(
+        "SELECT COALESCE(NULLIF(lang, ''), 'unset'), COUNT(*) FROM users GROUP BY COALESCE(NULLIF(lang, ''), 'unset')"
+    ).fetchall()
+    lmap = dict(lang_rows)
+
+    return (
+        f"🛠 <b>Admin Dashboard</b>\n"
+        f"🕒 <code>{now_dt.strftime('%Y-%m-%d %H:%M')} (UZT)</code> | ⏱ Uptime: <code>{_format_uptime()}</code>\n\n"
+        f"👥 <b>Users:</b> <code>{uc}</code>\n"
+        f"• Active today: <code>{active_today}</code> | New today: <code>{new_today}</code>\n"
+        f"• Active Pro: <code>{pro_cnt}</code>\n\n"
+        f"📊 <b>Usage &amp; Revenue:</b>\n"
+        f"• Total jobs: <code>{jc}</code> (🎙 STT: <code>{stt_c}</code> | 🔊 TTS: <code>{tts_c}</code>)\n"
+        f"• Referrals: <code>{rc}</code>\n"
+        f"• Stars: <code>{sc}</code> (~<code>${sc * 0.013:.2f}</code>)\n\n"
+        f"🌍 <b>Languages:</b> 🇺🇿 <code>{lmap.get('uz', 0)}</code> | 🇷🇺 <code>{lmap.get('ru', 0)}</code> | 🇬🇧 <code>{lmap.get('en', 0)}</code> | ❓ <code>{lmap.get('unset', 0)}</code>\n\n"
+        f"⚙️ <b>Admin Commands:</b>\n"
+        f"• <code>/admin user &lt;id&gt;</code> — inspect user\n"
+        f"• <code>/admin add &lt;id&gt; &lt;credits&gt;</code> — add/remove credits\n"
+        f"• <code>/admin pro &lt;id&gt; &lt;days&gt;</code> — grant Pro days\n"
+        f"• <code>/admin broadcast &lt;msg&gt;</code> — message all users"
+    )
+
+
+def format_admin_users_page(conn: sqlite3.Connection, today: str, sort: str = "top", page: int = 1, per_page: int = 10) -> tuple[str, dict]:
+    now_iso = now_uz().isoformat(timespec="seconds")
+    total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = max(1, min(page, pages))
+    offset = (page - 1) * per_page
+
+    order_sql = (
+        "ORDER BY COALESCE(created_at, '') DESC, user_id DESC"
+        if sort == "new"
+        else "ORDER BY total_uses DESC, COALESCE(created_at, '') DESC, user_id ASC"
+    )
     rows = conn.execute(
-        """
-        SELECT user_id, username, first_name, lang, total_uses, free_used, paid_credits, referrals, stars_spent, pro_until, created_at
+        f"""
+        SELECT user_id, username, first_name, lang, total_uses, COALESCE(stt_uses, 0), COALESCE(tts_uses, 0),
+               free_date, free_used, paid_credits, referrals, stars_spent, pro_until, created_at
         FROM users
-        ORDER BY total_uses DESC, created_at DESC
-        LIMIT ?
+        {order_sql}
+        LIMIT ? OFFSET ?
         """,
-        (limit,),
+        (per_page, offset),
     ).fetchall()
 
-    lines = [
-        "*24/7 Cloud Admin Dashboard*",
-        f"Users: `{uc}` (Active today: `{active_today}` | Pro: `{pro_cnt}`)",
-        f"Jobs: `{jc}` | Referrals: `{rc}` | Stars: `{sc}` (~${sc * 0.013:.2f})",
-        "",
-        f"*Users (Top {min(len(rows), limit)}):*",
-    ]
-    for idx, r in enumerate(rows, 1):
-        uid_, un_, fn_, lg_, tu_, fu_, pc_, rf_, st_, pu_, cr_ = r
-        nick = f"@{un_}" if un_ else "no_nick"
-        name = (fn_ or "").replace("*", "").replace("_", "").replace("`", "")[:18]
-        pro_tag = " [PRO]" if (pu_ and pu_ > now_iso) else ""
-        joined = (cr_ or "")[:10]
+    title = "🆕 Newest Users" if sort == "new" else "🏆 Top Users"
+    lines = [f"<b>{title}</b> — Page <code>{page}/{pages}</code> (Total: <code>{total}</code>)\n"]
+    if not rows:
+        lines.append("<i>No users yet.</i>")
+    for idx, r in enumerate(rows, offset + 1):
+        uid_, un_, fn_, lg_, tu_, stt_, tts_, fd_, fu_, pc_, rf_, st_, pu_, cr_ = r
+        nick = f"@{html.escape(un_)}" if un_ else "<i>no_nick</i>"
+        name = html.escape((fn_ or "")[:20])
+        pro_tag = " <b>[PRO]</b>" if (pu_ and pu_ > now_iso) else ""
+        today_used = fu_ if fd_ == today else 0
+        lang_tag = (lg_ or "—").upper()
+        joined = (cr_ or "")[:10] or "—"
         lines.append(
-            f"{idx}. {nick} ({name}) `id:{uid_}`{pro_tag}\n"
-            f"   uses:{tu_} | paid:{pc_} | refs:{rf_} | stars:{st_} | {(lg_ or 'uz').upper()} | {joined}"
+            f"<b>{idx}.</b> {nick} ({name}) <code>{uid_}</code>{pro_tag}\n"
+            f"   jobs:<code>{tu_}</code> (🎙{stt_}/🔊{tts_}) | today:<code>{today_used}/{FREE_DAILY_LIMIT}</code> | paid:<code>{pc_}</code> | ⭐<code>{st_}</code> | {lang_tag} | {joined}"
         )
-    return "\n".join(lines)
+
+    nav_row = []
+    if page > 1:
+        nav_row.append({"text": "⬅️ Prev", "callback_data": f"adm:{sort}:{page - 1}"})
+    nav_row.append({"text": f"📄 {page}/{pages}", "callback_data": f"adm:{sort}:{page}"})
+    if page < pages:
+        nav_row.append({"text": "Next ➡️", "callback_data": f"adm:{sort}:{page + 1}"})
+
+    other_sort = "new" if sort == "top" else "top"
+    other_label = "🆕 Switch to Newest" if sort == "top" else "🏆 Switch to Top"
+    kb = {
+        "inline_keyboard": [
+            nav_row,
+            [{"text": other_label, "callback_data": f"adm:{other_sort}:1"}, {"text": "📥 CSV", "callback_data": "adm:csv"}],
+            [{"text": "⬅️ Back to Dashboard", "callback_data": "adm:dash"}],
+        ]
+    }
+    return "\n".join(lines), kb
+
+
+def export_users_csv(conn: sqlite3.Connection) -> bytes:
+    rows = conn.execute(
+        """
+        SELECT user_id, username, first_name, lang, total_uses, COALESCE(stt_uses, 0), COALESCE(tts_uses, 0),
+               free_date, free_used, paid_credits, pro_until, referrals, stars_spent, created_at, last_active
+        FROM users
+        ORDER BY COALESCE(created_at, '') DESC, user_id ASC
+        """
+    ).fetchall()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["user_id", "username", "first_name", "lang", "total_uses", "stt_uses", "tts_uses", "free_date", "free_used", "paid_credits", "pro_until", "referrals", "stars_spent", "created_at", "last_active"])
+    w.writerows(rows)
+    return buf.getvalue().encode("utf-8")
+
+
+def format_admin_user_detail(conn: sqlite3.Connection, target_uid: int, today: str) -> str:
+    r = conn.execute(
+        """
+        SELECT user_id, username, first_name, lang, total_uses, COALESCE(stt_uses, 0), COALESCE(tts_uses, 0),
+               free_date, free_used, paid_credits, pro_until, referred_by, referrals, stars_spent, created_at, last_active
+        FROM users WHERE user_id = ?
+        """,
+        (target_uid,),
+    ).fetchone()
+    if not r:
+        return f"❌ User <code>{target_uid}</code> not found."
+    uid_, un_, fn_, lg_, tu_, stt_, tts_, fd_, fu_, pc_, pu_, rb_, rf_, st_, cr_, la_ = r
+    now_iso = now_uz().isoformat(timespec="seconds")
+    pro_status = f"Active until <code>{pu_[:16]}</code>" if (pu_ and pu_ > now_iso) else "No"
+    today_used = fu_ if fd_ == today else 0
+    nick = f"@{html.escape(un_)}" if un_ else "<i>none</i>"
+    return (
+        f"👤 <b>User Profile</b>\n"
+        f"• ID: <code>{uid_}</code>\n"
+        f"• Username: {nick} | Name: {html.escape(fn_ or '—')}\n"
+        f"• Language: <code>{(lg_ or 'unset').upper()}</code>\n"
+        f"• Free today: <code>{today_used}/{FREE_DAILY_LIMIT}</code> | Paid credits: <code>{pc_}</code>\n"
+        f"• Pro: {pro_status}\n"
+        f"• Total jobs: <code>{tu_}</code> (🎙 STT: <code>{stt_}</code> | 🔊 TTS: <code>{tts_}</code>)\n"
+        f"• Referrals: <code>{rf_}</code> (referred by: <code>{rb_ or '—'}</code>) | Stars: <code>{st_}</code>\n"
+        f"• Joined: <code>{(cr_ or '—')[:19]}</code>\n"
+        f"• Last active: <code>{(la_ or '—')[:19]}</code>"
+    )
 
 
 def run_tts_job(t: str, gk: str, bu: str, conn: sqlite3.Connection, uid: int, cid: int, today: str, body: str, lang: str, is_male: bool, is_raw: bool):
-    tier = consume_credit(conn, uid, today)
+    tier = consume_credit(conn, uid, today, kind="tts")
     if not tier:
         send_msg(t, cid, "Daily free limit reached! Upgrade with Stars or `/invite` a friend:", buy_kb())
         return
@@ -340,7 +548,7 @@ def run_tts_job(t: str, gk: str, bu: str, conn: sqlite3.Connection, uid: int, ci
 
 
 def run_stt_job(t: str, gk: str, bu: str, conn: sqlite3.Connection, uid: int, cid: int, today: str, file_id: str, lang: str):
-    tier = consume_credit(conn, uid, today)
+    tier = consume_credit(conn, uid, today, kind="stt")
     if not tier:
         send_msg(t, cid, "Daily free limit reached! Upgrade with Stars or `/invite` a friend:", buy_kb())
         return
@@ -417,17 +625,31 @@ def bot_loop():
                     conn.execute("UPDATE users SET lang = ? WHERE user_id = ?", (chosen, cb_uid))
                     conn.commit()
                     job = pending_jobs.pop(cb_uid, None)
-                    send_msg(
-                        t, cid,
-                        f"Language set to *{LANG_LABELS[chosen]}*.\n"
-                        f"Send a voice note for text, or type `/tts your text` for audio. Use `/lang` anytime to switch.",
-                    )
+                    send_msg(t, cid, LANG_READY_MSG[chosen], parse_mode="HTML")
                     if job:
-                        today_cb = date.today().isoformat()
+                        today_cb = today_uz()
                         if job[0] == "stt":
                             run_stt_job(t, gk, bu, conn, cb_uid, cid, today_cb, job[1], chosen)
                         elif job[0] == "tts":
                             run_tts_job(t, gk, bu, conn, cb_uid, cid, today_cb, job[1], chosen, job[2], job[3])
+                elif data.startswith("adm:") and cb_uid == oid:
+                    SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"]}, timeout=10)
+                    mid = cb["message"]["message_id"]
+                    today_cb = today_uz()
+                    parts = data.split(":")
+                    if data == "adm:dash":
+                        edit_msg(t, cid, mid, format_admin_dashboard(conn, today_cb), admin_dashboard_kb(), parse_mode="HTML")
+                    elif len(parts) == 3 and parts[1] in ("top", "new") and parts[2].isdigit():
+                        txt_u, kb_u = format_admin_users_page(conn, today_cb, sort=parts[1], page=int(parts[2]))
+                        edit_msg(t, cid, mid, txt_u, kb_u, parse_mode="HTML")
+                    elif data == "adm:csv":
+                        csv_bytes = export_users_csv(conn)
+                        SESSION.post(
+                            api(t, "sendDocument"),
+                            data={"chat_id": cid, "caption": f"All users export ({today_cb})"},
+                            files={"document": (f"uzscribe_users_{today_cb}.csv", csv_bytes, "text/csv")},
+                            timeout=45,
+                        )
                 continue
 
             msg = upd.get("message")
@@ -435,7 +657,10 @@ def bot_loop():
                 continue
             cid = msg["chat"]["id"]
             u = msg.get("from", {})
-            uid, uname, fname, today = u.get("id", cid), u.get("username", ""), u.get("first_name", ""), date.today().isoformat()
+            uid, uname, fname = u.get("id", cid), u.get("username", ""), u.get("first_name", "")
+            now_dt = now_uz()
+            now_iso = now_dt.isoformat(timespec="seconds")
+            today = now_dt.date().isoformat()
             row = conn.execute("SELECT free_date, free_used, paid_credits, pro_until, referrals, lang FROM users WHERE user_id = ?", (uid,)).fetchone()
             if row is None:
                 t0, ref_by, bonus = (msg.get("text") or "").strip(), None, 0
@@ -445,22 +670,22 @@ def bot_loop():
                         bonus = REFERRAL_BONUS
                         conn.execute("UPDATE users SET paid_credits = paid_credits + ?, referrals = referrals + 1 WHERE user_id = ?", (REFERRAL_BONUS, ref_by))
                 conn.execute(
-                    "INSERT INTO users (user_id, username, first_name, free_date, free_used, paid_credits, referred_by, lang, created_at) VALUES (?, ?, ?, ?, 0, ?, ?, '', ?)",
-                    (uid, uname, fname, today, bonus, ref_by, datetime.now().isoformat(timespec="seconds")),
+                    "INSERT INTO users (user_id, username, first_name, free_date, free_used, paid_credits, referred_by, lang, created_at, last_active) VALUES (?, ?, ?, ?, 0, ?, ?, '', ?, ?)",
+                    (uid, uname, fname, today, bonus, ref_by, now_iso, now_iso),
                 )
                 conn.commit()
                 row = (today, 0, bonus, None, 0, "")
             elif row[0] != today:
-                conn.execute("UPDATE users SET free_date = ?, free_used = 0, username = ?, first_name = ? WHERE user_id = ?", (today, uname, fname, uid))
+                conn.execute("UPDATE users SET free_date = ?, free_used = 0, username = ?, first_name = ?, last_active = ? WHERE user_id = ?", (today, uname, fname, now_iso, uid))
                 conn.commit()
                 row = (today, 0, row[2], row[3], row[4], row[5])
             else:
-                conn.execute("UPDATE users SET username = ?, first_name = ? WHERE user_id = ?", (uname, fname, uid))
+                conn.execute("UPDATE users SET username = ?, first_name = ?, last_active = ? WHERE user_id = ?", (uname, fname, now_iso, uid))
                 conn.commit()
             fu, pc, pu, refs, ulang = row[1], row[2], row[3], row[4], (row[5] or "")
             if ulang not in ("uz", "ru", "en"):
                 ulang = ""
-            pro = bool(pu and datetime.fromisoformat(pu) > datetime.now())
+            pro = bool(pu and datetime.fromisoformat(pu) > now_dt)
 
             if msg.get("successful_payment"):
                 sp = msg["successful_payment"]
@@ -469,7 +694,7 @@ def bot_loop():
                 if p["credits"]:
                     conn.execute("UPDATE users SET paid_credits = paid_credits + ?, stars_spent = stars_spent + ? WHERE user_id = ?", (p["credits"], stars, uid))
                 if p["pro_days"]:
-                    conn.execute("UPDATE users SET pro_until = ?, stars_spent = stars_spent + ? WHERE user_id = ?", ((datetime.now() + timedelta(days=p["pro_days"])).isoformat(timespec="seconds"), stars, uid))
+                    conn.execute("UPDATE users SET pro_until = ?, stars_spent = stars_spent + ? WHERE user_id = ?", ((now_dt + timedelta(days=p["pro_days"])).isoformat(timespec="seconds"), stars, uid))
                 conn.commit()
                 send_msg(t, cid, f"Payment received! Activated *{p['title']}*.")
                 if oid:
@@ -480,16 +705,26 @@ def bot_loop():
             if txt.startswith("/start"):
                 send_msg(
                     t, cid,
-                    f"*Welcome to @{bu}!*\n\n"
-                    f"I convert *Voice to Text* and *Text to Voice* in *O'zbek*, *Русский*, and *English*.\n\n"
-                    f"*How to use:*\n"
-                    f"1. *Voice -> Text:* Just send or forward any voice message, audio, or video note.\n"
-                    f"2. *Text -> Voice:* Send `/tts your text` (female voice) or `/tts_m your text` (male voice).\n"
-                    f"   _(Typos & punctuation are fixed automatically. Use `/tts_raw` for exact text.)_\n\n"
-                    f"*Commands:* `/lang` switch language | `/balance` credits (`{FREE_DAILY_LIMIT}/day` free) | `/invite` | `/buy`\n\n"
-                    f"*First, which language do you want to use?*",
+                    f"🚀 <b>Meet @{bu} — Your Instant AI Voice Assistant!</b>\n\n"
+                    f"Tired of listening to long voice notes or need realistic voiceovers in seconds?\n\n"
+                    f"<b>What I can do for you:</b>\n\n"
+                    f"1️⃣ <b>🎙 Voice → Text</b>\n"
+                    f"Just send or forward any voice message, audio, or video circle — I'll turn it into clean, readable text in 1 second.\n\n"
+                    f"2️⃣ <b>🔊 Text → Realistic Voice</b>\n"
+                    f"Type a command followed by your text to get natural human-like speech:\n"
+                    f"• Female voice: <code>/tts Hello, welcome!</code>\n"
+                    f"• Male voice: <code>/tts_m Hello, welcome!</code>\n"
+                    f"<i>(Typos &amp; commas are fixed automatically. Use <code>/tts_raw</code> for exact text.)</i>\n\n"
+                    f"🌍 <b>Languages:</b> 🇺🇿 O'zbek • 🇷🇺 Русский • 🇬🇧 English\n"
+                    f"🎁 <b>Free every day:</b> <b>{FREE_DAILY_LIMIT} free uses/day</b> + <b>+{REFERRAL_BONUS} bonus credits</b> per friend (/invite)\n\n"
+                    f"⚡ <b>Commands:</b> /help • /lang • /balance • /invite • /buy\n\n"
+                    f"👇 <b>Tap your language below to start right now:</b>",
                     lang_kb(),
+                    parse_mode="HTML",
                 )
+                continue
+            if txt.startswith("/help"):
+                send_msg(t, cid, LANG_READY_MSG.get(ulang, LANG_READY_MSG["en"]), parse_mode="HTML")
                 continue
             if txt.startswith("/lang"):
                 cur_label = LANG_LABELS.get(ulang, "Not selected")
@@ -505,8 +740,46 @@ def bot_loop():
                 send_msg(t, cid, f"Free today: `{max(0, FREE_DAILY_LIMIT - fu)}/{FREE_DAILY_LIMIT}`\nPaid: `{pc}`\nPro: `{'Active' if pro else 'No'}`", buy_kb())
                 continue
             if txt.startswith("/admin") and uid == oid:
-                lim = 50 if "all" in txt.lower() else 25
-                send_msg(t, cid, format_admin_report(conn, today, limit=lim))
+                parts = txt.split()
+                sub = parts[1].lower() if len(parts) > 1 else ""
+                if sub == "user" and len(parts) >= 3 and parts[2].lstrip("-").isdigit():
+                    send_msg(t, cid, format_admin_user_detail(conn, int(parts[2]), today), parse_mode="HTML")
+                elif sub == "add" and len(parts) >= 4 and parts[2].lstrip("-").isdigit() and parts[3].lstrip("-").isdigit():
+                    target_id, delta = int(parts[2]), int(parts[3])
+                    cur = conn.execute("UPDATE users SET paid_credits = MAX(0, paid_credits + ?) WHERE user_id = ?", (delta, target_id))
+                    conn.commit()
+                    if cur.rowcount:
+                        send_msg(t, cid, f"✅ Updated credits for <code>{target_id}</code> by <code>{delta:+d}</code>.\n\n{format_admin_user_detail(conn, target_id, today)}", parse_mode="HTML")
+                    else:
+                        send_msg(t, cid, f"❌ User <code>{target_id}</code> not found.", parse_mode="HTML")
+                elif sub == "pro" and len(parts) >= 4 and parts[2].lstrip("-").isdigit() and parts[3].isdigit():
+                    target_id, days = int(parts[2]), int(parts[3])
+                    until_iso = (now_dt + timedelta(days=days)).isoformat(timespec="seconds") if days > 0 else None
+                    cur = conn.execute("UPDATE users SET pro_until = ? WHERE user_id = ?", (until_iso, target_id))
+                    conn.commit()
+                    if cur.rowcount:
+                        status_txt = f"Pro granted for <b>{days} days</b>" if days > 0 else "Pro revoked"
+                        send_msg(t, cid, f"✅ {status_txt} for <code>{target_id}</code>.\n\n{format_admin_user_detail(conn, target_id, today)}", parse_mode="HTML")
+                    else:
+                        send_msg(t, cid, f"❌ User <code>{target_id}</code> not found.", parse_mode="HTML")
+                elif sub == "broadcast" and len(txt.split(None, 2)) >= 3:
+                    bmsg = txt.split(None, 2)[2].strip()
+                    uids = [r[0] for r in conn.execute("SELECT user_id FROM users ORDER BY user_id ASC").fetchall()]
+                    ok_cnt, fail_cnt = 0, 0
+                    for target_id in uids:
+                        try:
+                            if send_msg(t, target_id, bmsg, parse_mode="HTML"):
+                                ok_cnt += 1
+                            else:
+                                fail_cnt += 1
+                        except Exception:
+                            fail_cnt += 1
+                    send_msg(t, cid, f"📣 <b>Broadcast complete:</b>\n• Delivered: <code>{ok_cnt}</code>\n• Failed/blocked: <code>{fail_cnt}</code>", parse_mode="HTML")
+                elif sub == "all":
+                    txt_u, kb_u = format_admin_users_page(conn, today, sort="top", page=1)
+                    send_msg(t, cid, txt_u, kb_u, parse_mode="HTML")
+                else:
+                    send_msg(t, cid, format_admin_dashboard(conn, today), admin_dashboard_kb(), parse_mode="HTML")
                 continue
             if txt.startswith("/tts"):
                 cmd = txt.split(None, 1)[0].lower()
