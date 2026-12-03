@@ -748,19 +748,18 @@ def bot_loop():
                     t, cid,
                     f"🚀 <b>Meet @{bu} — Your Instant AI Voice Assistant!</b>\n\n"
                     f"Tired of listening to long voice notes or need realistic voiceovers in seconds?\n\n"
-                    f"<b>What I can do for you:</b>\n\n"
+                    f"<b>Just send a message — no setup needed:</b>\n\n"
                     f"1️⃣ <b>🎙 Voice → Text</b>\n"
-                    f"Just send or forward any voice message, audio, or video circle — I'll turn it into clean, readable text in 1 second.\n\n"
+                    f"Send or forward any voice note, audio, or video circle — get clean, readable text in 1 second.\n\n"
                     f"2️⃣ <b>🔊 Text → Realistic Voice</b>\n"
-                    f"Type a command followed by your text to get natural human-like speech:\n"
-                    f"• Female voice: <code>/tts Hello, welcome!</code>\n"
-                    f"• Male voice: <code>/tts_m Hello, welcome!</code>\n"
-                    f"<i>(Typos &amp; commas are fixed automatically. Use <code>/tts_raw</code> for exact text.)</i>\n\n"
-                    f"🌍 <b>Languages:</b> 🇺🇿 O'zbek • 🇷🇺 Русский • 🇬🇧 English\n"
+                    f"Just <b>type any text</b> right here and I'll turn it into natural speech!\n"
+                    f"• Female voice: just send your text (or <code>/tts text</code>)\n"
+                    f"• Male voice: <code>/tts_m your text</code>\n"
+                    f"<i>(Typos &amp; commas are fixed automatically. Use <code>/tts_raw text</code> for exact text.)</i>\n\n"
+                    f"🌍 <b>Auto-detects:</b> 🇺🇿 O'zbek • 🇷🇺 Русский • 🇬🇧 English\n"
                     f"🎁 <b>Free every day:</b> <b>{FREE_DAILY_LIMIT} free uses/day</b> + <b>+{REFERRAL_BONUS} bonus credits</b> per friend (/invite)\n\n"
                     f"⚡ <b>Commands:</b> /help • /lang • /balance • /invite • /buy\n\n"
-                    f"👇 <b>Tap your language below to start right now:</b>",
-                    lang_kb(),
+                    f"👇 <b>Try it now — send a voice note or type any text!</b>",
                     parse_mode="HTML",
                 )
                 continue
@@ -828,7 +827,7 @@ def bot_loop():
                 is_raw = cmd.startswith("/tts_raw")
                 body = txt.split(None, 1)[1].strip() if " " in txt else ""
                 if not body:
-                    send_msg(t, cid, "Usage: `/tts Assalomu alaykum!` (`/tts_m` male, `/tts_raw` exact text)")
+                    send_msg(t, cid, "Just send any text for female voice, or `/tts_m your text` for male voice (`/tts_raw` for exact text).")
                     continue
                 detected_lang = detect_tts_lang(gk, body)
                 if not detected_lang:
@@ -838,13 +837,18 @@ def bot_loop():
                 run_tts_job(t, gk, bu, conn, uid, cid, today, body, detected_lang, is_male, is_raw)
                 continue
 
+            if txt and not txt.startswith("/"):
+                detected_lang = detect_tts_lang(gk, txt)
+                if not detected_lang:
+                    pending_jobs[uid] = ("tts", txt, False, False)
+                    send_msg(t, cid, "Which language should I read this text in? Choose below:", tts_lang_kb())
+                    continue
+                run_tts_job(t, gk, bu, conn, uid, cid, today, txt, detected_lang, False, False)
+                continue
+
             media = msg.get("voice") or msg.get("audio") or msg.get("video_note")
             if media:
-                if not ulang:
-                    pending_jobs[uid] = ("stt", media["file_id"])
-                    send_msg(t, cid, "Which language is this audio in? Choose below:", lang_kb())
-                    continue
-                run_stt_job(t, gk, bu, conn, uid, cid, today, media["file_id"], ulang)
+                run_stt_job(t, gk, bu, conn, uid, cid, today, media["file_id"], ulang or "auto")
 
 
 web_app = FastAPI(title="UzScribeBot 24/7 Cloud")
