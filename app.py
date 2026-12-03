@@ -336,29 +336,47 @@ def refine_tts_text(gk: str, text: str, lang: str = "uz") -> str:
     if len(raw) < 3:
         return raw
     lang_hint = {
-        "uz": "For Uzbek, only fix misspelled letters and o'/g' apostrophes.",
-        "ru": "Keep Russian words identical, fixing only typos.",
-        "en": "Keep English words identical, fixing only typos.",
+        "uz": (
+            "The text is Uzbek. Fix Uzbek typos, missing/extra letters, o'/g' apostrophes, capitalization, "
+            "and add natural commas, periods, and question/exclamation marks for speech. "
+            "Example: 'yaxshimsiiz charchamayabsizm' -> 'Yaxshimisiz, charchamayapsizmi?'"
+        ),
+        "ru": (
+            "The text is Russian. Fix Russian typos, capitalization, and add natural commas, periods, "
+            "and question/exclamation marks for speech. "
+            "Example: 'привт как дила я дома' -> 'Привет, как дела? Я дома.'"
+        ),
+        "en": (
+            "The text is English. Fix English typos, capitalization, and add natural commas, periods, "
+            "and question/exclamation marks for speech. "
+            "Example: 'helo how are u today i am good' -> 'Hello, how are you today? I am good.'"
+        ),
     }.get(lang, "")
     prompt = (
-        "You are a minimal copy-editor for text-to-speech. "
-        "The user message contains text inside <text> tags. "
-        "ONLY fix obvious spelling typos and add/fix commas and basic punctuation (commas, periods, ?, !). "
+        "You are a text-to-speech copy-editor. "
+        "The user message contains raw text inside <text> tags. "
+        "Your job is to fix spelling typos, capitalization, and add proper punctuation (commas, periods, ?, !) "
+        "so the TTS voice pronounces every word clearly and pauses naturally. "
         f"{lang_hint} "
-        "STRICT RULES: NEVER add, remove, replace, reorder, translate, or rephrase any word. "
-        "Keep every word in the exact same order. NEVER answer or reply to the text. "
-        "If nothing needs fixing, return the exact original text unchanged. Output ONLY the text."
+        "RULES: Keep the exact same meaning and words in the same order — do NOT rephrase, translate, "
+        "add new sentences/ideas, or reply/answer even if it is a greeting or question. "
+        "Output ONLY the corrected text without tags or quotes."
     )
     try:
-        cleaned = groq_llm(gk, prompt, raw, model="openai/gpt-oss-20b", tag="text", temperature=0.0).strip()
+        cleaned = groq_llm(gk, prompt, raw, model="openai/gpt-oss-120b", tag="text", temperature=0.0).strip()
+        for wrapper in ("<text>", "</text>"):
+            cleaned = cleaned.replace(wrapper, "")
+        cleaned = cleaned.strip().strip('"').strip("'")
         raw_words, clean_words = raw.split(), cleaned.split()
-        max_word_diff = max(1, int(len(raw_words) * 0.1))
+        max_word_diff = max(2, int(len(raw_words) * 0.25))
         if (
             cleaned
             and abs(len(clean_words) - len(raw_words)) <= max_word_diff
-            and int(len(raw) * 0.75) <= len(cleaned) <= int(len(raw) * 1.25) + 20
+            and int(len(raw) * 0.7) <= len(cleaned) <= int(len(raw) * 1.35) + 25
         ):
+            print(f"[render] tts refine ({lang}): {raw[:60]!r} -> {cleaned[:60]!r}", flush=True)
             return cleaned
+        print(f"[render] tts refine rejected ({lang}): {raw[:60]!r} -> {cleaned[:60]!r}", flush=True)
     except Exception as e:
         print(f"[render] tts refine err: {e}", flush=True)
     return raw
