@@ -161,6 +161,15 @@ def lang_kb() -> dict:
     }
 
 
+def tts_lang_kb() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "🇺🇿 O'zbek (UZ)", "callback_data": "ttslang:uz"}, {"text": "🇷🇺 Русский (RU)", "callback_data": "ttslang:ru"}],
+            [{"text": "🇬🇧 English (EN)", "callback_data": "ttslang:en"}],
+        ]
+    }
+
+
 def consume_credit(conn: sqlite3.Connection, uid: int, today: str, kind: str = "stt") -> str | None:
     row = conn.execute(
         "SELECT free_date, free_used, paid_credits, pro_until FROM users WHERE user_id = ?",
@@ -296,6 +305,30 @@ TTS_VOICES = {
     "ru": ("ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural"),
     "en": ("en-US-AriaNeural", "en-US-GuyNeural"),
 }
+
+
+def detect_tts_lang(gk: str, text: str) -> str:
+    raw = text.strip()[:400]
+    if not raw or not any(ch.isalpha() for ch in raw):
+        return ""
+    prompt = (
+        "You are a strict language detector for text-to-speech. "
+        "Identify the language of the text inside <text> tags out of ONLY these 3 languages: "
+        "uz (Uzbek), ru (Russian), en (English). "
+        "If the text is clearly Uzbek, output: uz\n"
+        "If the text is clearly Russian, output: ru\n"
+        "If the text is clearly English, output: en\n"
+        "If it is ambiguous, mixed between languages, too short to be sure, or any other language, output: unknown\n"
+        "Output ONLY one lowercase word: uz, ru, en, or unknown."
+    )
+    try:
+        res = groq_llm(gk, prompt, raw, model="openai/gpt-oss-20b", tag="text", temperature=0.0).strip().lower()
+        tok = res.split()[0].strip(".,:;\"'`") if res else ""
+        if tok in ("uz", "ru", "en"):
+            return tok
+    except Exception as e:
+        print(f"[render] tts lang detect err: {e}", flush=True)
+    return ""
 
 
 def refine_tts_text(gk: str, text: str, lang: str = "uz") -> str:
@@ -632,6 +665,14 @@ def bot_loop():
                             run_stt_job(t, gk, bu, conn, cb_uid, cid, today_cb, job[1], chosen)
                         elif job[0] == "tts":
                             run_tts_job(t, gk, bu, conn, cb_uid, cid, today_cb, job[1], chosen, job[2], job[3])
+                elif data.startswith("ttslang:") and data[8:] in ("uz", "ru", "en"):
+                    chosen = data[8:]
+                    SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": f"Generating {chosen.upper()} voice..."}, timeout=10)
+                    job = pending_jobs.pop(cb_uid, None)
+                    if job and job[0] == "tts":
+                        run_tts_job(t, gk, bu, conn, cb_uid, cid, today_uz(), job[1], chosen, job[2], job[3])
+                    else:
+                        send_msg(t, cid, "That TTS request expired — please send `/tts your text` again.")
                 elif data.startswith("adm:") and cb_uid == oid:
                     SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"]}, timeout=10)
                     mid = cb["message"]["message_id"]
@@ -789,11 +830,12 @@ def bot_loop():
                 if not body:
                     send_msg(t, cid, "Usage: `/tts Assalomu alaykum!` (`/tts_m` male, `/tts_raw` exact text)")
                     continue
-                if not ulang:
+                detected_lang = detect_tts_lang(gk, body)
+                if not detected_lang:
                     pending_jobs[uid] = ("tts", body, is_male, is_raw)
-                    send_msg(t, cid, "Which language is this text in? Choose below:", lang_kb())
+                    send_msg(t, cid, "Which language should I read this text in? Choose below:", tts_lang_kb())
                     continue
-                run_tts_job(t, gk, bu, conn, uid, cid, today, body, ulang, is_male, is_raw)
+                run_tts_job(t, gk, bu, conn, uid, cid, today, body, detected_lang, is_male, is_raw)
                 continue
 
             media = msg.get("voice") or msg.get("audio") or msg.get("video_note")
