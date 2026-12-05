@@ -306,10 +306,9 @@ def normalize_audio_name(fname: str) -> tuple[str, str]:
     return f"{stem}{new_ext}", mime
 
 
-def groq_transcribe(gk: str, audio_bytes: bytes, fname: str, lang: str = "uz") -> str:
-    safe_name, mime = normalize_audio_name(fname)
+def _whisper_call(gk: str, audio_bytes: bytes, safe_name: str, mime: str, lang: str = "") -> tuple[str, str]:
     h = {"Authorization": f"Bearer {gk}"}
-    d = {"model": "whisper-large-v3", "response_format": "json"}
+    d = {"model": "whisper-large-v3", "response_format": "verbose_json"}
     if lang in ("uz", "ru", "en"):
         d["language"] = lang
     if lang == "uz":
@@ -317,6 +316,8 @@ def groq_transcribe(gk: str, audio_bytes: bytes, fname: str, lang: str = "uz") -
             "Assalomu alaykum! O'zbekiston, Toshkent, ovozli xabar, uchrashuv, loyiha, "
             "rahmat, yaxshimisiz, vaqt, soniya, matn, tarjima, o', g', sh, ch."
         )
+    elif not lang:
+        d["prompt"] = "Assalomu alaykum! Привет! Hello! O'zbekiston, Toshkent, o', g', sh, ch."
     r = SESSION.post(
         "https://api.groq.com/openai/v1/audio/transcriptions",
         headers=h,
@@ -327,8 +328,26 @@ def groq_transcribe(gk: str, audio_bytes: bytes, fname: str, lang: str = "uz") -
     if not r.ok:
         print(f"[render] groq_transcribe {r.status_code} ({safe_name}): {r.text[:300]}", flush=True)
         r.raise_for_status()
-    raw = (r.json().get("text") or "").strip()
-    if lang == "uz" and len(raw) >= 4:
+    j = r.json()
+    return (j.get("text") or "").strip(), (j.get("language") or "").strip().lower()
+
+
+def groq_transcribe(gk: str, audio_bytes: bytes, fname: str, lang: str = "uz") -> str:
+    safe_name, mime = normalize_audio_name(fname)
+    lang_map = {"uz": "uz", "uzbek": "uz", "ru": "ru", "russian": "ru", "en": "en", "english": "en"}
+    slavic_fallback = {"ukrainian", "belarusian", "bulgarian", "serbian", "macedonian"}
+
+    forced = lang if lang in ("uz", "ru", "en") else ""
+    raw, detected = _whisper_call(gk, audio_bytes, safe_name, mime, lang=forced)
+    final_lang = forced or lang_map.get(detected, "")
+
+    if not final_lang and raw:
+        fallback_lang = "ru" if detected in slavic_fallback else "uz"
+        print(f"[render] stt detected unsupported lang '{detected}', retrying as '{fallback_lang}'", flush=True)
+        raw, _ = _whisper_call(gk, audio_bytes, safe_name, mime, lang=fallback_lang)
+        final_lang = fallback_lang
+
+    if final_lang == "uz" and len(raw) >= 4:
         try:
             cleaned = groq_llm(
                 gk,
