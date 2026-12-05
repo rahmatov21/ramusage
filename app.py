@@ -523,7 +523,9 @@ def format_admin_dashboard(conn: sqlite3.Connection, today: str) -> str:
         f"• <code>/admin user &lt;id&gt;</code> — inspect user\n"
         f"• <code>/admin add &lt;id&gt; &lt;credits&gt;</code> — add/remove credits\n"
         f"• <code>/admin pro &lt;id&gt; &lt;days&gt;</code> — grant Pro days\n"
-        f"• <code>/admin broadcast &lt;msg&gt;</code> — message all users"
+        f"• <code>/admin broadcast &lt;msg&gt;</code> — message all users\n"
+        f"• <code>/admin gift &lt;credits&gt; &lt;msg&gt;</code> — broadcast &amp; gift delivered users\n"
+        f"• <code>/admin gift_ids &lt;credits&gt; &lt;id1,id2&gt; | &lt;msg&gt;</code> — recover &amp; gift IDs"
     )
 
 
@@ -891,6 +893,55 @@ def bot_loop():
                         except Exception:
                             fail_cnt += 1
                     send_msg(t, cid, f"📣 <b>Broadcast complete:</b>\n• Delivered: <code>{ok_cnt}</code>\n• Failed/blocked: <code>{fail_cnt}</code>", parse_mode="HTML")
+                elif sub == "gift" and len(parts) >= 4 and parts[2].isdigit():
+                    credits = int(parts[2])
+                    gmsg = txt.split(None, 3)[3].strip()
+                    uids = [r[0] for r in conn.execute("SELECT user_id FROM users ORDER BY user_id ASC").fetchall()]
+                    ok_cnt, fail_cnt = 0, 0
+                    for target_id in uids:
+                        try:
+                            if send_msg(t, target_id, gmsg, parse_mode="HTML"):
+                                conn.execute("UPDATE users SET paid_credits = paid_credits + ? WHERE user_id = ?", (credits, target_id))
+                                ok_cnt += 1
+                            else:
+                                fail_cnt += 1
+                        except Exception:
+                            fail_cnt += 1
+                    conn.commit()
+                    send_msg(t, cid, f"🎁 <b>Gift broadcast complete (+{credits} credits):</b>\n• Delivered &amp; gifted: <code>{ok_cnt}</code>\n• Failed/blocked: <code>{fail_cnt}</code>", parse_mode="HTML")
+                elif sub == "gift_ids" and len(parts) >= 4 and parts[2].isdigit() and "|" in txt:
+                    credits = int(parts[2])
+                    rest = txt.split(None, 3)[3]
+                    ids_part, gmsg = rest.split("|", 1)
+                    gmsg = gmsg.strip()
+                    raw_ids = [int(x) for x in re.findall(r"\d+", ids_part)]
+                    seen_ids = list(dict.fromkeys(raw_ids))
+                    ok_cnt, new_cnt, fail_cnt = 0, 0, 0
+                    for target_id in seen_ids:
+                        try:
+                            if send_msg(t, target_id, gmsg, parse_mode="HTML"):
+                                exists = conn.execute("SELECT 1 FROM users WHERE user_id = ?", (target_id,)).fetchone()
+                                if exists:
+                                    conn.execute("UPDATE users SET paid_credits = paid_credits + ? WHERE user_id = ?", (credits, target_id))
+                                else:
+                                    conn.execute(
+                                        "INSERT INTO users (user_id, username, first_name, free_date, free_used, paid_credits, referred_by, lang, created_at, last_active) VALUES (?, '', '', ?, 0, ?, NULL, '', ?, ?)",
+                                        (target_id, today, credits, now_iso, now_iso),
+                                    )
+                                    new_cnt += 1
+                                ok_cnt += 1
+                            else:
+                                fail_cnt += 1
+                        except Exception:
+                            fail_cnt += 1
+                    conn.commit()
+                    send_msg(
+                        t, cid,
+                        f"🎁 <b>Gift IDs complete (+{credits} credits):</b>\n"
+                        f"• Delivered &amp; gifted: <code>{ok_cnt}</code> (new saved: <code>{new_cnt}</code>)\n"
+                        f"• Failed/blocked (not added): <code>{fail_cnt}</code>",
+                        parse_mode="HTML",
+                    )
                 elif sub == "all":
                     txt_u, kb_u = format_admin_users_page(conn, today, sort="top", page=1)
                     send_msg(t, cid, txt_u, kb_u, parse_mode="HTML")
