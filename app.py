@@ -24,6 +24,11 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 
+try:
+    import psycopg2
+except ImportError:
+    psycopg2 = None
+
 DB_PATH = Path(__file__).resolve().parent / "scribe_users.db"
 FREE_DAILY_LIMIT, REFERRAL_BONUS = 10, 10
 UZ_TZ = timezone(timedelta(hours=5))
@@ -103,14 +108,58 @@ def api(t: str, m: str) -> str:
     return f"https://api.telegram.org/bot{t}/{m}"
 
 
-def init_db() -> sqlite3.Connection:
-    c = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+class DBConn:
+    """Unified SQLite / PostgreSQL (Neon) connection with auto-reconnect."""
+
+    def __init__(self, db_url: str = ""):
+        self.db_url = db_url.strip()
+        if self.db_url.startswith("postgres://"):
+            self.db_url = "postgresql://" + self.db_url[len("postgres://"):]
+        self.is_pg = bool(self.db_url and psycopg2 is not None)
+        self._conn = None
+        self._connect()
+
+    def _connect(self):
+        if self.is_pg:
+            self._conn = psycopg2.connect(self.db_url, connect_timeout=15)
+            self._conn.autocommit = True
+        else:
+            self._conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+
+    def execute(self, sql: str, params: tuple = ()):
+        if not self.is_pg:
+            return self._conn.execute(sql, params)
+        pg_sql = sql.replace("?", "%s")
+        for attempt in range(2):
+            try:
+                if self._conn is None or self._conn.closed:
+                    self._connect()
+                cur = self._conn.cursor()
+                cur.execute(pg_sql, params)
+                return cur
+            except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                if attempt == 1:
+                    raise
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._connect()
+
+    def commit(self):
+        if not self.is_pg and self._conn is not None:
+            self._conn.commit()
+
+
+def init_db() -> DBConn:
+    db_url = os.environ.get("DATABASE_URL", "").strip()
+    c = DBConn(db_url)
     c.execute(
         """
         CREATE TABLE IF NOT EXISTS users (
-            user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
+            user_id BIGINT PRIMARY KEY, username TEXT, first_name TEXT,
             free_date TEXT, free_used INTEGER DEFAULT 0, paid_credits INTEGER DEFAULT 0,
-            pro_until TEXT, referred_by INTEGER, referrals INTEGER DEFAULT 0,
+            pro_until TEXT, referred_by BIGINT, referrals INTEGER DEFAULT 0,
             total_uses INTEGER DEFAULT 0, stars_spent INTEGER DEFAULT 0,
             lang TEXT DEFAULT '', created_at TEXT,
             last_active TEXT, stt_uses INTEGER DEFAULT 0, tts_uses INTEGER DEFAULT 0
@@ -120,9 +169,10 @@ def init_db() -> sqlite3.Connection:
     for col_def in ("last_active TEXT", "stt_uses INTEGER DEFAULT 0", "tts_uses INTEGER DEFAULT 0"):
         try:
             c.execute(f"ALTER TABLE users ADD COLUMN {col_def}")
-        except sqlite3.OperationalError:
+        except Exception:
             pass
     c.commit()
+    print(f"[render] DB initialized: {'PostgreSQL (Neon)' if c.is_pg else 'SQLite (local)'}", flush=True)
     return c
 
 
@@ -455,9 +505,12 @@ def format_admin_dashboard(conn: sqlite3.Connection, today: str) -> str:
     ).fetchall()
     lmap = dict(lang_rows)
 
+    db_label = "PostgreSQL (Persistent)" if getattr(conn, "is_pg", False) else "SQLite (Local)"
+
     return (
         f"🛠 <b>Admin Dashboard</b>\n"
-        f"🕒 <code>{now_dt.strftime('%Y-%m-%d %H:%M')} (UZT)</code> | ⏱ Uptime: <code>{_format_uptime()}</code>\n\n"
+        f"🕒 <code>{now_dt.strftime('%Y-%m-%d %H:%M')} (UZT)</code> | ⏱ Uptime: <code>{_format_uptime()}</code>\n"
+        f"🗄 <b>DB:</b> <code>{db_label}</code>\n\n"
         f"👥 <b>Users:</b> <code>{uc}</code>\n"
         f"• Active today: <code>{active_today}</code> | New today: <code>{new_today}</code>\n"
         f"• Active Pro: <code>{pro_cnt}</code>\n\n"
@@ -806,7 +859,10 @@ def bot_loop():
                     send_msg(t, cid, format_admin_user_detail(conn, int(parts[2]), today), parse_mode="HTML")
                 elif sub == "add" and len(parts) >= 4 and parts[2].lstrip("-").isdigit() and parts[3].lstrip("-").isdigit():
                     target_id, delta = int(parts[2]), int(parts[3])
-                    cur = conn.execute("UPDATE users SET paid_credits = MAX(0, paid_credits + ?) WHERE user_id = ?", (delta, target_id))
+                    cur = conn.execute(
+                        "UPDATE users SET paid_credits = CASE WHEN paid_credits + ? < 0 THEN 0 ELSE paid_credits + ? END WHERE user_id = ?",
+                        (delta, delta, target_id),
+                    )
                     conn.commit()
                     if cur.rowcount:
                         send_msg(t, cid, f"✅ Updated credits for <code>{target_id}</code> by <code>{delta:+d}</code>.\n\n{format_admin_user_detail(conn, target_id, today)}", parse_mode="HTML")

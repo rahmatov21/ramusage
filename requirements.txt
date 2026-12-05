@@ -2,3 +2,4 @@ fastapi
 uvicorn
 requests
 edge-tts
+psycopg2-binary
