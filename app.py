@@ -696,11 +696,12 @@ def _fmt_duration(minutes: int) -> str:
 def format_pdf_preview(book: "ExtractedBook", lang: str) -> tuple[str, dict]:
     lang_str = LANG_LABELS.get(lang, "❓ Choose language below")
     trunc_note = "\n<i>⚠️ Large book — first ~250k chars will be converted.</i>" if book.truncated else ""
-    scan_note = (
-        f"\n<i>ℹ️ Skipped {book.scanned_pages} image-only page(s).</i>"
-        if book.scanned_pages > 0
-        else ""
-    )
+    if book.ocr_pages_done > 0:
+        scan_note = f"\n<i>🔎 OCR read {book.ocr_pages_done} scanned page(s).</i>"
+    elif book.scanned_pages > 0:
+        scan_note = f"\n<i>ℹ️ Skipped {book.scanned_pages} image-only page(s).</i>"
+    else:
+        scan_note = ""
     txt = (
         f"📚 <b>PDF Audiobook Ready</b>\n\n"
         f"📖 <b>Title:</b> {html.escape(book.title)}\n"
@@ -865,6 +866,7 @@ def run_stt_job(t: str, gk: str, bu: str, conn: sqlite3.Connection, uid: int, ci
 def bot_loop():
     t = os.environ.get("SCRIBE_BOT_TOKEN", "").strip()
     gk = os.environ.get("GROQ_API_KEY", "").strip()
+    ocr_key = os.environ.get("OCR_SPACE_API_KEY", "").strip()
     oid = int(os.environ.get("OWNER_CHAT_ID", "0") or "0")
     if not t or not gk:
         print("[render] Missing SCRIBE_BOT_TOKEN or GROQ_API_KEY", flush=True)
@@ -1219,7 +1221,7 @@ def bot_loop():
                     try:
                         fp = SESSION.get(api(t, "getFile"), params={"file_id": doc["file_id"]}, timeout=20).json()["result"]["file_path"]
                         pdf_bytes = SESSION.get(f"https://api.telegram.org/file/bot{t}/{fp}", timeout=60).content
-                        book = extract_pdf_book(pdf_bytes, fallback_title=doc_name or "Audiobook")
+                        book = extract_pdf_book(pdf_bytes, fallback_title=doc_name or "Audiobook", ocr_api_key=ocr_key)
                         detected_lang = detect_tts_lang(gk, book.sample_text)
                         pending_pdfs[uid] = {"book": book, "lang": detected_lang}
                         ptxt, pkb = format_pdf_preview(book, detected_lang)

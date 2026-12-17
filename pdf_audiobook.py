@@ -13,11 +13,15 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 import pymupdf as fitz
+import requests
 
 MIN_DIGITAL_CHARS = 35
 MAX_BOOK_CHARS = 250_000
 MAX_CHAPTER_CHARS = 35_000  # ~35-40 min audio (~13 MB MP3), safely under Telegram's 50 MB limit
 MAX_CHAPTERS = 25
+MAX_OCR_PAGES = 30
+OCR_SPACE_ENDPOINT = "https://api.ocr.space/parse/image"
+OCR_MAX_BYTES = 940 * 1024  # Safely under OCR.space 1 MB free limit
 
 SKIP_SECTION_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("front_matter", re.compile(r"\b(copyright|all rights reserved|isbn|cataloging-in-publication|published by|legal notice|colophon)\b", re.I)),
@@ -80,12 +84,54 @@ class ExtractedBook:
     total_pages: int
     digital_pages: int
     scanned_pages: int
+    ocr_pages_done: int = 0
     chapters: list[BookChapter] = field(default_factory=list)
     total_words: int = 0
     total_chars: int = 0
     est_minutes: int = 1
     truncated: bool = False
     sample_text: str = ""
+
+
+def _render_page_jpeg(page: fitz.Page) -> bytes:
+    """Render a scanned PDF page to JPEG strictly under OCR.space's 1 MB limit."""
+    for dpi, quality in ((180, 82), (150, 74), (125, 65), (100, 55)):
+        pix = page.get_pixmap(dpi=dpi, alpha=False)
+        data = pix.tobytes("jpeg", jpg_quality=quality)
+        if len(data) <= OCR_MAX_BYTES:
+            return data
+    pix = page.get_pixmap(dpi=85, alpha=False)
+    return pix.tobytes("jpeg", jpg_quality=50)
+
+
+def _ocr_space_image(image_bytes: bytes, api_key: str) -> str:
+    """Run OCR.space Engine 3 (with Engine 2 fallback) on a JPEG page image."""
+    for engine in ("3", "2"):
+        try:
+            resp = requests.post(
+                OCR_SPACE_ENDPOINT,
+                headers={"apikey": api_key},
+                data={
+                    "OCREngine": engine,
+                    "language": "auto" if engine == "3" else "eng",
+                    "scale": "true",
+                    "detectOrientation": "true",
+                },
+                files={"file": ("page.jpg", image_bytes, "image/jpeg")},
+                timeout=45,
+            )
+            if not resp.ok:
+                continue
+            payload = resp.json()
+            if not isinstance(payload, dict) or payload.get("IsErroredOnProcessing"):
+                continue
+            parsed = payload.get("ParsedResults") or []
+            text = "\n\n".join((p.get("ParsedText") or "").strip() for p in parsed if (p.get("ParsedText") or "").strip()).strip()
+            if text:
+                return text
+        except Exception as e:
+            print(f"[render] ocr_space engine {engine} err: {e}", flush=True)
+    return ""
 
 
 def _normalize_rep(text: str) -> str:
@@ -192,8 +238,10 @@ def extract_pdf_book(
     *,
     max_chars: int = MAX_BOOK_CHARS,
     max_chapters: int = MAX_CHAPTERS,
+    ocr_api_key: str = "",
+    max_ocr_pages: int = MAX_OCR_PAGES,
 ) -> ExtractedBook:
-    """Extract clean, chaptered narrative text from a digital PDF."""
+    """Extract clean, chaptered narrative text from a digital or scanned PDF."""
     try:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     except Exception as e:
@@ -218,6 +266,8 @@ def extract_pdf_book(
         bottom_counter: Counter[str] = Counter()
         digital_pages = 0
         scanned_pages = 0
+        ocr_pages_done = 0
+        ocr_key = (ocr_api_key or "").strip()
 
         for page in doc:
             h = max(1.0, float(page.rect.height))
@@ -250,6 +300,13 @@ def extract_pdf_book(
 
             if alnum_total < MIN_DIGITAL_CHARS and _page_has_substantial_image(page):
                 scanned_pages += 1
+                if ocr_key and ocr_pages_done < max_ocr_pages:
+                    ocr_txt = _ocr_space_image(_render_page_jpeg(page), ocr_key)
+                    if ocr_txt:
+                        ocr_pages_done += 1
+                        ocr_chunks = [p.strip() for p in re.split(r"\n\s*\n+", ocr_txt.replace("\r\n", "\n")) if p.strip()]
+                        n_ch = max(1, len(ocr_chunks))
+                        blocks = [(round(i / n_ch, 4), round((i + 1) / n_ch, 4), ch) for i, ch in enumerate(ocr_chunks)]
             else:
                 digital_pages += 1
             page_blocks.append(blocks)
@@ -381,6 +438,7 @@ def extract_pdf_book(
             total_pages=total_pages,
             digital_pages=digital_pages,
             scanned_pages=scanned_pages,
+            ocr_pages_done=ocr_pages_done,
             chapters=final_chapters,
             total_words=total_words,
             total_chars=total_chars,
