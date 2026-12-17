@@ -700,10 +700,11 @@ def generate_book_vibe(
 
     lang_name = {"uz": "Uzbek Latin (using o', g', sh, ch)", "ru": "Russian", "en": "English"}.get(lang, "English")
     sample_indices = sorted({0, len(book.chapters) // 2, len(book.chapters) - 1})
-    excerpts = "\n".join(
-        f"[{book.chapters[i].title}]: {re.sub(r'\\s+', ' ', book.chapters[i].text[:450]).strip()}"
-        for i in sample_indices
-    )
+    excerpt_lines = []
+    for i in sample_indices:
+        clean_ex = re.sub(r"\s+", " ", book.chapters[i].text[:450]).strip()
+        excerpt_lines.append(f"[{book.chapters[i].title}]: {clean_ex}")
+    excerpts = "\n".join(excerpt_lines)
     ch_list = ", ".join(c.title for c in book.chapters[:15])
 
     sys_prompt = (
