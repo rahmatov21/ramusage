@@ -1,0 +1,531 @@
+"""Lightweight, layout-aware PDF-to-Audiobook engine for @UzScribeBot.
+
+Adapted from audiobook_forge (PyMuPDF extraction + deterministic header/footer/citation cleaning +
+Edge TTS concurrent chunked synthesis) with zero FFmpeg dependency so it runs cleanly on Heroku 512MB.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Callable
+
+import pymupdf as fitz
+
+MIN_DIGITAL_CHARS = 35
+MAX_BOOK_CHARS = 250_000
+MAX_CHAPTER_CHARS = 35_000  # ~35-40 min audio (~13 MB MP3), safely under Telegram's 50 MB limit
+MAX_CHAPTERS = 25
+
+SKIP_SECTION_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("front_matter", re.compile(r"\b(copyright|all rights reserved|isbn|cataloging-in-publication|published by|legal notice|colophon)\b", re.I)),
+    ("toc", re.compile(r"^(table\s+of\s+contents|contents|mundarija|оглавление|содержание|list\s+of\s+(figures|tables|illustrations))$", re.I)),
+    ("front_matter", re.compile(r"^(cover|title\s+page|half\s+title|dedication|epigraph|also\s+by|praise\s+for|front\s+matter|frontispiece)$", re.I)),
+    ("appendix", re.compile(r"^(appendix|appendices|приложение|ilova)\b", re.I)),
+    ("references", re.compile(r"^(references|bibliography|works\s+cited|further\s+reading|selected\s+bibliography|sources|endnotes|notes|footnotes|adabiyotlar|литература|библиография)$", re.I)),
+    ("index", re.compile(r"^(index|subject\s+index|author\s+index|name\s+index)$", re.I)),
+    ("back_matter", re.compile(r"^(glossary|acknowledgments?|acknowledgements?|about\s+the\s+author|about\s+the\s+publisher|colophon|credits|permissions|back\s+matter)$", re.I)),
+]
+
+KEEP_SECTION_RE = re.compile(
+    r"^(chapter|part|book|section|prologue|epilogue|introduction|preface|foreword|conclusion|afterword|"
+    r"lesson|unit|module|bob|qism|kirish|xulosa|глава|часть|введение|заключение|пролог|эпилог)\b",
+    re.I,
+)
+
+HEADING_RE = re.compile(
+    r"^(?:#{1,3}\s*)?(?:"
+    r"(?:chapter|part|section|book|bob|qism|глава|часть)\s+(?:\d+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b.*|"
+    r"(?:\d+\s*-\s*bob)\b.*|"
+    r"(?:prologue|epilogue|preface|foreword|introduction|conclusion|afterword|"
+    r"kirish|xulosa|муқаддима|введение|заключение|пролог|эпилог)\s*$"
+    r")",
+    re.I,
+)
+
+PAGE_NUMBER_RE = re.compile(
+    r"^\s*(?:[-–—•|]*\s*)?(?:page\s+|p\.?\s*|стр\.?\s*|bet\s+)?(?:\d{1,5}|[ivxlcdm]{1,7})(?:\s*[-–—•|]*)?\s*$",
+    re.I,
+)
+URL_RE = re.compile(r"https?://\S+|www\.\S+", re.I)
+BRACKET_CITATION_RE = re.compile(r"\s*\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]")
+SCENE_BREAK_RE = re.compile(r"^\s*(?:[*•·\-–—~]{2,}\s*)+$")
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…\"'”’»])\s+")
+
+KEEP_HYPHEN_PREFIXES = {
+    "self", "well", "non", "anti", "multi", "long", "short", "high", "low",
+    "full", "half", "part", "one", "two", "three", "four", "five", "six",
+    "seven", "eight", "nine", "ten", "real", "life", "mind", "time",
+    "day", "year", "hand", "first", "second", "third", "best", "worst",
+    "all", "ex", "re", "co", "pre", "post", "sub", "mid", "off", "on",
+    "up", "down", "out", "in", "over", "under", "cross", "double", "single",
+}
+
+
+@dataclass
+class BookChapter:
+    index: int
+    title: str
+    text: str
+    start_page: int
+    end_page: int
+
+
+@dataclass
+class ExtractedBook:
+    title: str
+    author: str
+    total_pages: int
+    digital_pages: int
+    scanned_pages: int
+    chapters: list[BookChapter] = field(default_factory=list)
+    total_words: int = 0
+    total_chars: int = 0
+    est_minutes: int = 1
+    truncated: bool = False
+    sample_text: str = ""
+
+
+def _normalize_rep(text: str) -> str:
+    t = re.sub(r"\d+", "#", text.strip().lower())
+    return re.sub(r"\s+", " ", t)
+
+
+def _page_has_substantial_image(page: fitz.Page) -> bool:
+    images = page.get_images(full=True)
+    if not images:
+        return False
+    page_area = max(1.0, page.rect.width * page.rect.height)
+    for img_info in images:
+        try:
+            for r in page.get_image_rects(img_info[0]):
+                if (r.width * r.height) / page_area >= 0.15:
+                    return True
+        except Exception:
+            return True
+    return len(images) > 0
+
+
+def _clean_text_block(text: str) -> str:
+    # Rejoin line-break hyphens unless it's a known compound prefix
+    def _rejoin_hyphen(m: re.Match[str]) -> str:
+        prefix, nxt = m.group(1), m.group(2)
+        if prefix.lower() in KEEP_HYPHEN_PREFIXES:
+            return f"{prefix}-{nxt}"
+        return f"{prefix}{nxt}"
+
+    t = re.sub(r"([A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ]{2,})-\s*\n\s*([a-zа-яёўқғҳ]{2,})", _rejoin_hyphen, text)
+    # Collapse single line breaks inside paragraphs to spaces
+    t = re.sub(r"(?<!\n)\n(?!\n)", " ", t)
+    t = URL_RE.sub("", t)
+    t = BRACKET_CITATION_RE.sub("", t)
+    t = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", t)
+    t = re.sub(r"[ \t]+", " ", t)
+    return t.strip()
+
+
+def _looks_like_toc_body(text: str) -> bool:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 4:
+        return False
+    toc_lines = sum(1 for ln in lines if re.search(r"(?:\.{3,}|\s{3,})\s*\d{1,4}\s*$", ln))
+    return (toc_lines / len(lines)) >= 0.45
+
+
+def _should_skip_section(title: str, body: str) -> bool:
+    if len(body.split()) < 15:
+        return True
+    if KEEP_SECTION_RE.match(title.strip()):
+        return False
+    for _, pat in SKIP_SECTION_RULES:
+        if pat.search(title.strip()):
+            return True
+    if _looks_like_toc_body(body):
+        return True
+    return False
+
+
+def _sanitize_filename(name: str, max_len: int = 55) -> str:
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", name)
+    clean = re.sub(r"\s+", " ", clean).strip(" .")
+    return (clean or "audiobook")[:max_len]
+
+
+def _split_long_chapter(ch: BookChapter, max_chars: int = MAX_CHAPTER_CHARS) -> list[BookChapter]:
+    if len(ch.text) <= max_chars:
+        return [ch]
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", ch.text) if p.strip()]
+    parts: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    for p in paragraphs:
+        if buf and buf_len + len(p) + 2 > max_chars:
+            parts.append("\n\n".join(buf))
+            buf = [p]
+            buf_len = len(p)
+        else:
+            buf.append(p)
+            buf_len += len(p) + (2 if len(buf) > 1 else 0)
+    if buf:
+        parts.append("\n\n".join(buf))
+    if len(parts) == 1:
+        return [ch]
+    out: list[BookChapter] = []
+    for i, part_text in enumerate(parts, 1):
+        out.append(
+            BookChapter(
+                index=0,
+                title=f"{ch.title} (Part {i}/{len(parts)})",
+                text=part_text,
+                start_page=ch.start_page,
+                end_page=ch.end_page,
+            )
+        )
+    return out
+
+
+def extract_pdf_book(
+    pdf_bytes: bytes,
+    fallback_title: str = "Audiobook",
+    *,
+    max_chars: int = MAX_BOOK_CHARS,
+    max_chapters: int = MAX_CHAPTERS,
+) -> ExtractedBook:
+    """Extract clean, chaptered narrative text from a digital PDF."""
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception as e:
+        raise ValueError(f"Could not open PDF file: {e}") from e
+
+    try:
+        if doc.is_encrypted and not doc.authenticate(""):
+            raise ValueError("This PDF is password-protected. Please send an unlocked PDF.")
+
+        total_pages = len(doc)
+        if total_pages == 0:
+            raise ValueError("This PDF has no pages.")
+
+        meta = doc.metadata or {}
+        title = (meta.get("title") or "").strip() or Path_stem(fallback_title)
+        author = (meta.get("author") or "").strip() or "UzScribe Audiobook"
+        toc = doc.get_toc() or []
+
+        # Pass 1: Extract layout blocks per page & count repeated headers/footers
+        page_blocks: list[list[tuple[float, float, str]]] = []
+        top_counter: Counter[str] = Counter()
+        bottom_counter: Counter[str] = Counter()
+        digital_pages = 0
+        scanned_pages = 0
+
+        for page in doc:
+            h = max(1.0, float(page.rect.height))
+            pdict = page.get_text("dict", sort=True)
+            blocks: list[tuple[float, float, str]] = []
+            alnum_total = 0
+
+            for b in pdict.get("blocks", []):
+                if b.get("type") != 0:
+                    continue
+                lines_txt: list[str] = []
+                for line in b.get("lines", []):
+                    lstr = "".join(span.get("text", "") for span in line.get("spans", [])).strip()
+                    if lstr:
+                        lines_txt.append(lstr)
+                btxt = "\n".join(lines_txt).strip()
+                if not btxt:
+                    continue
+                alnum_total += sum(1 for c in btxt if c.isalnum())
+                bbox = b.get("bbox", (0.0, 0.0, 0.0, h))
+                y0 = max(0.0, min(1.0, float(bbox[1]) / h))
+                y1 = max(0.0, min(1.0, float(bbox[3]) / h))
+                blocks.append((y0, y1, btxt))
+                if len(btxt) <= 100:
+                    norm = _normalize_rep(btxt)
+                    if y0 < 0.12:
+                        top_counter[norm] += 1
+                    elif y1 > 0.88:
+                        bottom_counter[norm] += 1
+
+            if alnum_total < MIN_DIGITAL_CHARS and _page_has_substantial_image(page):
+                scanned_pages += 1
+            else:
+                digital_pages += 1
+            page_blocks.append(blocks)
+
+        min_rep = max(3, int(total_pages * 0.30))
+        repeated_headers = {k for k, v in top_counter.items() if v >= min_rep}
+        repeated_footers = {k for k, v in bottom_counter.items() if v >= min_rep}
+
+        # Pass 2: Clean each page's blocks
+        cleaned_pages: list[str] = []
+        for blocks in page_blocks:
+            kept: list[str] = []
+            for y0, y1, btxt in blocks:
+                if PAGE_NUMBER_RE.match(btxt) and (y0 < 0.15 or y1 > 0.85 or len(btxt) <= 12):
+                    continue
+                norm = _normalize_rep(btxt)
+                if y0 < 0.12 and norm in repeated_headers:
+                    continue
+                if y1 > 0.88 and norm in repeated_footers:
+                    continue
+                if SCENE_BREAK_RE.match(btxt):
+                    continue
+                cleaned = _clean_text_block(btxt)
+                if cleaned and any(c.isalnum() for c in cleaned):
+                    kept.append(cleaned)
+            cleaned_pages.append("\n\n".join(kept))
+
+        if not any(p.strip() for p in cleaned_pages):
+            if scanned_pages > 0:
+                raise ValueError(
+                    f"This PDF appears to be scanned images ({scanned_pages}/{total_pages} pages) "
+                    "with no selectable text. Please send a text-based PDF."
+                )
+            raise ValueError("No readable text was found in this PDF.")
+
+        # Pass 3: Build chapter boundaries from TOC, headings, or page chunks
+        entries: list[tuple[str, int]] = []
+        if toc:
+            lvl1 = [(str(t).strip(), int(p)) for lvl, t, p in toc if lvl == 1 and str(t).strip() and 1 <= int(p) <= total_pages]
+            chosen = lvl1 if len(lvl1) >= 2 else [
+                (str(t).strip(), int(p)) for lvl, t, p in toc if lvl <= 2 and str(t).strip() and 1 <= int(p) <= total_pages
+            ]
+            seen_pgs: set[int] = set()
+            for t_str, pg in chosen:
+                if pg not in seen_pgs and (not entries or pg >= entries[-1][1]):
+                    seen_pgs.add(pg)
+                    entries.append((t_str[:80], pg))
+
+        if len(entries) < 2:
+            detected: list[tuple[str, int]] = []
+            for pg_idx, blocks in enumerate(page_blocks, 1):
+                for _, _, btxt in blocks[:4]:
+                    first_ln = btxt.splitlines()[0].strip() if btxt.splitlines() else ""
+                    if 3 <= len(first_ln) <= 100 and HEADING_RE.match(first_ln):
+                        detected.append((re.sub(r"^#{1,3}\s*", "", first_ln)[:80], pg_idx))
+                        break
+            if len(detected) >= 2:
+                entries = detected
+
+        raw_chapters: list[BookChapter] = []
+        if entries:
+            if entries[0][1] > 1:
+                entries.insert(0, ("Front Matter", 1))
+            for idx, (ctitle, start_pg) in enumerate(entries):
+                end_pg = (entries[idx + 1][1] - 1) if idx + 1 < len(entries) else total_pages
+                end_pg = max(start_pg, end_pg)
+                body = "\n\n".join(cleaned_pages[p - 1] for p in range(start_pg, end_pg + 1) if cleaned_pages[p - 1].strip())
+                if body.strip():
+                    raw_chapters.append(BookChapter(idx + 1, ctitle, body, start_pg, end_pg))
+        else:
+            chunk_pages = 10 if total_pages > 12 else total_pages
+            for idx, start_pg in enumerate(range(1, total_pages + 1, chunk_pages), 1):
+                end_pg = min(total_pages, start_pg + chunk_pages - 1)
+                ctitle = title if chunk_pages == total_pages else f"Part {idx} (Pages {start_pg}-{end_pg})"
+                body = "\n\n".join(cleaned_pages[p - 1] for p in range(start_pg, end_pg + 1) if cleaned_pages[p - 1].strip())
+                if body.strip():
+                    raw_chapters.append(BookChapter(idx, ctitle, body, start_pg, end_pg))
+
+        # Filter boilerplate sections only when multiple sections exist and at least 1 survives
+        if len(raw_chapters) > 1:
+            filtered = [c for c in raw_chapters if not _should_skip_section(c.title, c.text)]
+            if filtered:
+                raw_chapters = filtered
+
+        # Split oversized chapters so each MP3 stays comfortably under Telegram's 50 MB cap
+        split_chapters: list[BookChapter] = []
+        for ch in raw_chapters:
+            split_chapters.extend(_split_long_chapter(ch))
+
+        # Apply overall character and chapter caps for safe Heroku RAM & runtime
+        final_chapters: list[BookChapter] = []
+        total_chars = 0
+        truncated = False
+        for ch in split_chapters:
+            if len(final_chapters) >= max_chapters:
+                truncated = True
+                break
+            remaining = max_chars - total_chars
+            if remaining < 200:
+                truncated = True
+                break
+            ch_text = ch.text
+            if len(ch_text) > remaining:
+                cut = ch_text[:remaining]
+                last_dot = max(cut.rfind("."), cut.rfind("!"), cut.rfind("?"))
+                ch_text = (cut[: last_dot + 1] if last_dot > remaining // 2 else cut).strip()
+                truncated = True
+            final_chapters.append(
+                BookChapter(
+                    index=len(final_chapters) + 1,
+                    title=ch.title,
+                    text=ch_text,
+                    start_page=ch.start_page,
+                    end_page=ch.end_page,
+                )
+            )
+            total_chars += len(ch_text)
+
+        if not final_chapters:
+            raise ValueError("No readable text remained after cleaning this PDF.")
+
+        total_words = sum(len(c.text.split()) for c in final_chapters)
+        est_minutes = max(1, int(round(total_words / 150.0)))
+        sample = " ".join(c.text for c in final_chapters)[:700].strip()
+
+        return ExtractedBook(
+            title=title[:90],
+            author=author[:60],
+            total_pages=total_pages,
+            digital_pages=digital_pages,
+            scanned_pages=scanned_pages,
+            chapters=final_chapters,
+            total_words=total_words,
+            total_chars=total_chars,
+            est_minutes=est_minutes,
+            truncated=truncated,
+            sample_text=sample,
+        )
+    finally:
+        doc.close()
+
+
+def Path_stem(name: str) -> str:
+    clean = name.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    if "." in clean:
+        clean = clean.rsplit(".", 1)[0]
+    return clean.strip() or "Audiobook"
+
+
+def chunk_text_for_tts(text: str, max_chars: int = 2800) -> list[str]:
+    """Split chapter text into sentence-safe chunks for fast Edge TTS synthesis."""
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", text.replace("\r\n", "\n")) if p.strip()]
+    chunks: list[str] = []
+    pending: list[str] = []
+    pending_len = 0
+
+    def flush() -> None:
+        nonlocal pending, pending_len
+        if pending:
+            chunks.append("\n\n".join(pending))
+            pending = []
+            pending_len = 0
+
+    for para in paragraphs:
+        clean_p = re.sub(r"[ \t]+", " ", re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", para)).strip()
+        if not clean_p or not any(c.isalnum() for c in clean_p):
+            continue
+        if len(clean_p) <= max_chars:
+            add = len(clean_p) + (2 if pending else 0)
+            if pending and pending_len + add > max_chars:
+                flush()
+            pending.append(clean_p)
+            pending_len += len(clean_p) + (2 if len(pending) > 1 else 0)
+            continue
+
+        flush()
+        sentences = SENTENCE_SPLIT_RE.split(clean_p)
+        cur = ""
+        for sent in sentences:
+            sent = sent.strip()
+            if not sent:
+                continue
+            if len(sent) > max_chars:
+                if cur:
+                    chunks.append(cur)
+                    cur = ""
+                buf = ""
+                for w in sent.split():
+                    if len(buf) + len(w) + 1 <= max_chars:
+                        buf = f"{buf} {w}".strip()
+                    else:
+                        if buf:
+                            chunks.append(buf)
+                        buf = w
+                if buf:
+                    cur = buf
+            elif len(cur) + len(sent) + 1 <= max_chars:
+                cur = f"{cur} {sent}".strip()
+            else:
+                if cur:
+                    chunks.append(cur)
+                cur = sent
+        if cur:
+            chunks.append(cur)
+
+    flush()
+    return chunks
+
+
+def _strip_id3v2(mp3_bytes: bytes) -> bytes:
+    """Strip leading ID3v2 header (if present) so concatenated MP3 frames play seamlessly."""
+    if len(mp3_bytes) >= 10 and mp3_bytes[:3] == b"ID3":
+        size = (
+            ((mp3_bytes[6] & 0x7F) << 21)
+            | ((mp3_bytes[7] & 0x7F) << 14)
+            | ((mp3_bytes[8] & 0x7F) << 7)
+            | (mp3_bytes[9] & 0x7F)
+        )
+        return mp3_bytes[10 + size :]
+    return mp3_bytes
+
+
+async def _synth_chunk(text: str, voice: str, retries: int = 3) -> bytes:
+    import edge_tts
+
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            comm = edge_tts.Communicate(text, voice)
+            buf = bytearray()
+            async for chunk in comm.stream():
+                if chunk.get("type") == "audio":
+                    buf.extend(chunk["data"])
+            if buf:
+                return bytes(buf)
+            raise RuntimeError("Empty audio response from Edge TTS")
+        except Exception as e:
+            last_err = e
+            await asyncio.sleep(1.0 * (attempt + 1))
+    raise RuntimeError(f"Edge TTS failed after {retries} attempts: {last_err}")
+
+
+async def _synthesize_chapter_async(
+    text: str,
+    voice: str,
+    concurrency: int = 4,
+    on_chunk_done: Callable[[int, int], None] | None = None,
+) -> bytes:
+    chunks = chunk_text_for_tts(text)
+    if not chunks:
+        return b""
+    sem = asyncio.Semaphore(max(1, concurrency))
+    results: list[bytes] = [b""] * len(chunks)
+    done_count = 0
+
+    async def worker(idx: int, chunk_text: str) -> None:
+        nonlocal done_count
+        async with sem:
+            data = await _synth_chunk(chunk_text, voice)
+            results[idx] = _strip_id3v2(data)
+            done_count += 1
+            if on_chunk_done:
+                try:
+                    on_chunk_done(done_count, len(chunks))
+                except Exception:
+                    pass
+
+    await asyncio.gather(*(worker(i, c) for i, c in enumerate(chunks)))
+    return b"".join(results)
+
+
+def synthesize_chapter_mp3(
+    text: str,
+    voice: str,
+    concurrency: int = 4,
+    on_chunk_done: Callable[[int, int], None] | None = None,
+) -> bytes:
+    """Synthesize a full chapter into a single valid MP3 byte buffer."""
+    return asyncio.run(_synthesize_chapter_async(text, voice, concurrency=concurrency, on_chunk_done=on_chunk_done))

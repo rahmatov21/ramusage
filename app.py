@@ -1,9 +1,10 @@
 """
-@UzScribeBot — 24/7 Cloud Bot on Render Free Tier (~45 MB RAM)
+@UzScribeBot — 24/7 Cloud Bot (Heroku / Render)
 Features:
   - Speech-to-Text (STT): Groq Whisper Large v3 (UZ / RU / EN) + 120B Uzbek Latin cleanup
-  - Text-to-Speech (TTS): /tts & /tts_m neural voices (UZ / RU / EN) via edge-tts + AI typo/punctuation fixer
-  - Native Telegram Stars (XTR) billing + /invite + /admin dashboard
+  - Text-to-Speech (TTS): plain text / /tts / /tts_m neural voices (UZ / RU / EN) + AI typo/comma fixer
+  - PDF to Audiobook: layout-aware PyMuPDF extraction + chaptered Edge TTS MP3 audiobook delivery
+  - Native Telegram Stars (XTR) billing + /invite + /admin dashboard + Neon PostgreSQL persistence
 """
 
 import asyncio
@@ -29,6 +30,19 @@ try:
 except ImportError:
     psycopg2 = None
 
+try:
+    from pdf_audiobook import (
+        ExtractedBook,
+        _sanitize_filename,
+        extract_pdf_book,
+        synthesize_chapter_mp3,
+    )
+except ImportError:
+    ExtractedBook = None  # type: ignore[assignment]
+    _sanitize_filename = None  # type: ignore[assignment]
+    extract_pdf_book = None  # type: ignore[assignment]
+    synthesize_chapter_mp3 = None  # type: ignore[assignment]
+
 DB_PATH = Path(__file__).resolve().parent / "scribe_users.db"
 FREE_DAILY_LIMIT, REFERRAL_BONUS = 10, 10
 UZ_TZ = timezone(timedelta(hours=5))
@@ -51,35 +65,41 @@ LANG_LABELS = {
 LANG_READY_MSG = {
     "uz": (
         "✅ <b>Til tanlandi: O'zbek (UZ)</b>\n\n"
-        "<b>Qanday ishlatish kerak? (2 ta oddiy usul):</b>\n\n"
-        "1️⃣ <b>Ovozni matnga aylantirish:</b>\n"
-        "Menga istalgan ovozli xabar, audio yoki yumaloq video yuboring (yoki forward qiling) — 1 soniyada toza matn olasiz!\n\n"
-        "2️⃣ <b>Matnni ovozga aylantirish:</b>\n"
-        "• Ayol ovozi: <code>/tts Assalomu alaykum, bugun ob-havo juda yaxshi!</code>\n"
-        "• Erkak ovozi: <code>/tts_m Assalomu alaykum, bugun ob-havo juda yaxshi!</code>\n"
+        "<b>Qanday ishlatish kerak? (3 ta oddiy usul):</b>\n\n"
+        "1️⃣ <b>🎙 Ovozni matnga aylantirish:</b>\n"
+        "Menga istalgan ovozli xabar, audio yoki yumaloq video yuboring — 1 soniyada toza matn olasiz!\n\n"
+        "2️⃣ <b>🔊 Matnni ovozga aylantirish:</b>\n"
+        "• Ayol ovozi: shunchaki matn yozing (yoki <code>/tts matn</code>)\n"
+        "• Erkak ovozi: <code>/tts_m Assalomu alaykum!</code>\n"
         "<i>(Imlo xatolari va vergullar avtomatik to'g'rilanadi.)</i>\n\n"
+        "3️⃣ <b>📚 PDF → Audiokitob:</b>\n"
+        "Istalgan <b>.pdf</b> kitob yoki hujjatni yuboring — boblarga bo'lingan tayyor MP3 audiokitob olasiz!\n\n"
         "🎁 Har kuni <b>10 ta bepul</b> foydalanish • Tilni almashtirish: /lang"
     ),
     "ru": (
         "✅ <b>Язык выбран: Русский (RU)</b>\n\n"
-        "<b>Как пользоваться? (2 простых способа):</b>\n\n"
-        "1️⃣ <b>Голос в текст:</b>\n"
-        "Отправьте или перешлите мне любое голосовое, аудио или видеокружок — получите чистый текст за 1 секунду!\n\n"
-        "2️⃣ <b>Текст в голос:</b>\n"
-        "• Женский голос: <code>/tts Привет! Как твои дела сегодня?</code>\n"
-        "• Мужской голос: <code>/tts_m Привет! Как твои дела сегодня?</code>\n"
+        "<b>Как пользоваться? (3 простых способа):</b>\n\n"
+        "1️⃣ <b>🎙 Голос в текст:</b>\n"
+        "Отправьте или перешлите любое голосовое, аудио или видеокружок — получите чистый текст за 1 секунду!\n\n"
+        "2️⃣ <b>🔊 Текст в голос:</b>\n"
+        "• Женский голос: просто напишите текст (или <code>/tts текст</code>)\n"
+        "• Мужской голос: <code>/tts_m Привет!</code>\n"
         "<i>(Опечатки и запятые исправляются автоматически.)</i>\n\n"
+        "3️⃣ <b>📚 PDF → Аудиокнига:</b>\n"
+        "Отправьте любой <b>.pdf</b> файл или книгу — бот превратит его в главы MP3 аудиокниги!\n\n"
         "🎁 <b>10 бесплатных</b> использований каждый день • Сменить язык: /lang"
     ),
     "en": (
         "✅ <b>Language set: English (EN)</b>\n\n"
-        "<b>How to use (2 simple ways):</b>\n\n"
-        "1️⃣ <b>Voice → Text:</b>\n"
+        "<b>How to use (3 simple ways):</b>\n\n"
+        "1️⃣ <b>🎙 Voice → Text:</b>\n"
         "Send or forward any voice message, audio, or video circle — get clean text in 1 second!\n\n"
-        "2️⃣ <b>Text → Voice:</b>\n"
-        "• Female voice: <code>/tts Hello! How are you doing today?</code>\n"
-        "• Male voice: <code>/tts_m Hello! How are you doing today?</code>\n"
+        "2️⃣ <b>🔊 Text → Voice:</b>\n"
+        "• Female voice: just send any text (or <code>/tts text</code>)\n"
+        "• Male voice: <code>/tts_m Hello there!</code>\n"
         "<i>(Typos and commas are fixed automatically.)</i>\n\n"
+        "3️⃣ <b>📚 PDF → Audiobook:</b>\n"
+        "Send any <b>.pdf</b> book or document — get a clean chaptered MP3 audiobook right in Telegram!\n\n"
         "🎁 <b>10 free</b> uses every day • Switch language: /lang"
     ),
 }
@@ -162,11 +182,12 @@ def init_db() -> DBConn:
             pro_until TEXT, referred_by BIGINT, referrals INTEGER DEFAULT 0,
             total_uses INTEGER DEFAULT 0, stars_spent INTEGER DEFAULT 0,
             lang TEXT DEFAULT '', created_at TEXT,
-            last_active TEXT, stt_uses INTEGER DEFAULT 0, tts_uses INTEGER DEFAULT 0
+            last_active TEXT, stt_uses INTEGER DEFAULT 0, tts_uses INTEGER DEFAULT 0,
+            pdf_uses INTEGER DEFAULT 0
         )
         """
     )
-    for col_def in ("last_active TEXT", "stt_uses INTEGER DEFAULT 0", "tts_uses INTEGER DEFAULT 0"):
+    for col_def in ("last_active TEXT", "stt_uses INTEGER DEFAULT 0", "tts_uses INTEGER DEFAULT 0", "pdf_uses INTEGER DEFAULT 0"):
         try:
             c.execute(f"ALTER TABLE users ADD COLUMN {col_def}")
         except Exception:
@@ -185,6 +206,17 @@ def send_msg(t: str, cid: int, txt: str, rm: dict | None = None, parse_mode: str
         p.pop("parse_mode", None)
         r = SESSION.post(api(t, "sendMessage"), json=p, timeout=20).json()
     return bool(r.get("ok"))
+
+
+def send_msg_id(t: str, cid: int, txt: str, rm: dict | None = None, parse_mode: str = "HTML") -> int | None:
+    p = {"chat_id": cid, "text": txt[:4000], "parse_mode": parse_mode}
+    if rm:
+        p["reply_markup"] = rm
+    r = SESSION.post(api(t, "sendMessage"), json=p, timeout=20).json()
+    if not r.get("ok"):
+        p.pop("parse_mode", None)
+        r = SESSION.post(api(t, "sendMessage"), json=p, timeout=20).json()
+    return r.get("result", {}).get("message_id") if r.get("ok") else None
 
 
 def edit_msg(t: str, cid: int, mid: int, txt: str, rm: dict | None = None, parse_mode: str = "HTML"):
@@ -235,7 +267,7 @@ def consume_credit(conn: sqlite3.Connection, uid: int, today: str, kind: str = "
     now_dt = now_uz()
     now_iso = now_dt.isoformat(timespec="seconds")
     pro = bool(pu and datetime.fromisoformat(pu) > now_dt)
-    kind_col = "tts_uses" if kind == "tts" else "stt_uses"
+    kind_col = {"tts": "tts_uses", "pdf": "pdf_uses"}.get(kind, "stt_uses")
     if pro:
         conn.execute(
             f"UPDATE users SET total_uses = total_uses + 1, {kind_col} = COALESCE({kind_col}, 0) + 1, last_active = ? WHERE user_id = ?",
@@ -504,8 +536,8 @@ def _format_uptime() -> str:
 def format_admin_dashboard(conn: sqlite3.Connection, today: str) -> str:
     now_dt = now_uz()
     now_iso = now_dt.isoformat(timespec="seconds")
-    uc, jc, stt_c, tts_c, sc, rc = conn.execute(
-        "SELECT COUNT(*), COALESCE(SUM(total_uses),0), COALESCE(SUM(stt_uses),0), COALESCE(SUM(tts_uses),0), COALESCE(SUM(stars_spent),0), COALESCE(SUM(referrals),0) FROM users"
+    uc, jc, stt_c, tts_c, pdf_c, sc, rc = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(total_uses),0), COALESCE(SUM(stt_uses),0), COALESCE(SUM(tts_uses),0), COALESCE(SUM(pdf_uses),0), COALESCE(SUM(stars_spent),0), COALESCE(SUM(referrals),0) FROM users"
     ).fetchone()
     active_today = conn.execute(
         "SELECT COUNT(*) FROM users WHERE substr(COALESCE(last_active, ''), 1, 10) = ? OR (free_date = ? AND free_used > 0)",
@@ -534,7 +566,7 @@ def format_admin_dashboard(conn: sqlite3.Connection, today: str) -> str:
         f"• Active today: <code>{active_today}</code> | New today: <code>{new_today}</code>\n"
         f"• Active Pro: <code>{pro_cnt}</code>\n\n"
         f"📊 <b>Usage &amp; Revenue:</b>\n"
-        f"• Total jobs: <code>{jc}</code> (🎙 STT: <code>{stt_c}</code> | 🔊 TTS: <code>{tts_c}</code>)\n"
+        f"• Total jobs: <code>{jc}</code> (🎙 STT: <code>{stt_c}</code> | 🔊 TTS: <code>{tts_c}</code> | 📚 PDF: <code>{pdf_c}</code>)\n"
         f"• Referrals: <code>{rc}</code>\n"
         f"• Stars: <code>{sc}</code> (~<code>${sc * 0.013:.2f}</code>)\n\n"
         f"🌍 <b>Languages:</b> 🇺🇿 <code>{lmap.get('uz', 0)}</code> | 🇷🇺 <code>{lmap.get('ru', 0)}</code> | 🇬🇧 <code>{lmap.get('en', 0)}</code> | ❓ <code>{lmap.get('unset', 0)}</code>\n\n"
@@ -653,6 +685,135 @@ def format_admin_user_detail(conn: sqlite3.Connection, target_uid: int, today: s
     )
 
 
+def _fmt_duration(minutes: int) -> str:
+    mins = max(1, int(minutes))
+    if mins < 60:
+        return f"~{mins} min"
+    h, m = divmod(mins, 60)
+    return f"~{h}h {m}m" if m else f"~{h}h"
+
+
+def format_pdf_preview(book: "ExtractedBook", lang: str) -> tuple[str, dict]:
+    lang_str = LANG_LABELS.get(lang, "❓ Choose language below")
+    trunc_note = "\n<i>⚠️ Large book — first ~250k chars will be converted.</i>" if book.truncated else ""
+    scan_note = (
+        f"\n<i>ℹ️ Skipped {book.scanned_pages} image-only page(s).</i>"
+        if book.scanned_pages > 0
+        else ""
+    )
+    txt = (
+        f"📚 <b>PDF Audiobook Ready</b>\n\n"
+        f"📖 <b>Title:</b> {html.escape(book.title)}\n"
+        f"✍️ <b>Author:</b> {html.escape(book.author)}\n"
+        f"📄 <b>Pages:</b> <code>{book.total_pages}</code> | 🎧 <b>Parts:</b> <code>{len(book.chapters)}</code>\n"
+        f"📝 <b>Words:</b> <code>{book.total_words:,}</code> ({_fmt_duration(book.est_minutes)})\n"
+        f"🌍 <b>Voice Language:</b> {lang_str}"
+        f"{scan_note}{trunc_note}\n\n"
+        f"{'👇 <b>Pick a voice to start generating:</b>' if lang in ('uz', 'ru', 'en') else '👇 <b>First, select the book language:</b>'}"
+    )
+    rows: list[list[dict]] = []
+    if lang in ("uz", "ru", "en"):
+        rows.append([
+            {"text": "👩 Female Voice", "callback_data": "pdf:go:f"},
+            {"text": "👨 Male Voice", "callback_data": "pdf:go:m"},
+        ])
+    rows.append([
+        {"text": ("✅ " if lang == "uz" else "") + "🇺🇿 UZ", "callback_data": "pdf:lang:uz"},
+        {"text": ("✅ " if lang == "ru" else "") + "🇷🇺 RU", "callback_data": "pdf:lang:ru"},
+        {"text": ("✅ " if lang == "en" else "") + "🇬🇧 EN", "callback_data": "pdf:lang:en"},
+    ])
+    rows.append([{"text": "❌ Cancel", "callback_data": "pdf:cancel"}])
+    return txt, {"inline_keyboard": rows}
+
+
+def run_pdf_audiobook_worker(
+    t: str,
+    bu: str,
+    uid: int,
+    cid: int,
+    status_mid: int | None,
+    book: "ExtractedBook",
+    lang: str,
+    is_male: bool,
+    active_set: set[int],
+):
+    ws = requests.Session()
+    voice_pair = TTS_VOICES.get(lang, TTS_VOICES["en"])
+    voice = voice_pair[1] if is_male else voice_pair[0]
+    voice_label = "Male" if is_male else "Female"
+    total_parts = len(book.chapters)
+    sent_parts = 0
+
+    def _edit_status(msg_html: str):
+        if status_mid:
+            try:
+                ws.post(
+                    api(t, "editMessageText"),
+                    json={"chat_id": cid, "message_id": status_mid, "text": msg_html[:4000], "parse_mode": "HTML"},
+                    timeout=15,
+                )
+            except Exception:
+                pass
+
+    try:
+        for idx, ch in enumerate(book.chapters, 1):
+            _edit_status(
+                f"🎧 <b>Generating Audiobook...</b>\n"
+                f"📖 {html.escape(book.title)}\n"
+                f"🔊 Part <code>{idx}/{total_parts}</code>: <i>{html.escape(ch.title[:60])}</i>\n"
+                f"🎙 Voice: {LANG_LABELS.get(lang, lang.upper())} ({voice_label})"
+            )
+            try:
+                ws.post(api(t, "sendChatAction"), json={"chat_id": cid, "action": "upload_voice"}, timeout=10)
+            except Exception:
+                pass
+
+            mp3_bytes = synthesize_chapter_mp3(ch.text, voice, concurrency=4)
+            if not mp3_bytes:
+                continue
+
+            safe_base = _sanitize_filename(f"{idx:02d}_{ch.title}", max_len=50)
+            audio_title = f"{idx}/{total_parts} — {ch.title}"[:64] if total_parts > 1 else book.title[:64]
+            caption = (
+                f"🎧 {book.title}\n"
+                f"Part {idx}/{total_parts}: {ch.title} (pp. {ch.start_page}-{ch.end_page})\n"
+                f"@{bu}"
+            )[:1000]
+            resp = ws.post(
+                api(t, "sendAudio"),
+                data={
+                    "chat_id": cid,
+                    "title": audio_title,
+                    "performer": book.author[:64],
+                    "caption": caption,
+                },
+                files={"audio": (f"{safe_base}.mp3", mp3_bytes, "audio/mpeg")},
+                timeout=120,
+            ).json()
+            if resp.get("ok"):
+                sent_parts += 1
+            else:
+                print(f"[render] pdf sendAudio err part {idx}: {str(resp)[:200]}", flush=True)
+
+        if sent_parts > 0:
+            _edit_status(
+                f"✅ <b>Audiobook Complete!</b>\n"
+                f"📖 {html.escape(book.title)}\n"
+                f"🎧 Sent <code>{sent_parts}/{total_parts}</code> audio part(s) ({_fmt_duration(book.est_minutes)})."
+            )
+        else:
+            _edit_status("❌ Could not generate audio from this PDF. Please try again.")
+    except Exception as e:
+        print(f"[render] pdf worker err: {e}", flush=True)
+        _edit_status("❌ Audiobook generation failed — please try again.")
+    finally:
+        active_set.discard(uid)
+        try:
+            ws.close()
+        except Exception:
+            pass
+
+
 def run_tts_job(t: str, gk: str, bu: str, conn: sqlite3.Connection, uid: int, cid: int, today: str, body: str, lang: str, is_male: bool, is_raw: bool):
     tier = consume_credit(conn, uid, today, kind="tts")
     if not tier:
@@ -710,9 +871,11 @@ def bot_loop():
         return
     conn = init_db()
     bu = SESSION.get(api(t, "getMe"), timeout=15).json()["result"]["username"]
-    print(f"[render] @{bu} 24/7 cloud bot live (STT + TTS | UZ / RU / EN)!", flush=True)
+    print(f"[render] @{bu} 24/7 cloud bot live (STT + TTS + PDF Audiobook | UZ / RU / EN)!", flush=True)
     offset = 0
     pending_jobs: dict[int, tuple] = {}
+    pending_pdfs: dict[int, dict] = {}
+    active_pdf_users: set[int] = set()
 
     while True:
         try:
@@ -767,6 +930,48 @@ def bot_loop():
                         run_tts_job(t, gk, bu, conn, cb_uid, cid, today_uz(), job[1], chosen, job[2], job[3])
                     else:
                         send_msg(t, cid, "That TTS request expired — please send `/tts your text` again.")
+                elif data.startswith("pdf:"):
+                    mid = cb["message"]["message_id"]
+                    if data == "pdf:cancel":
+                        pending_pdfs.pop(cb_uid, None)
+                        SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Cancelled"}, timeout=10)
+                        edit_msg(t, cid, mid, "❌ PDF audiobook cancelled.", parse_mode="HTML")
+                    elif data.startswith("pdf:lang:") and data[9:] in ("uz", "ru", "en"):
+                        chosen = data[9:]
+                        item = pending_pdfs.get(cb_uid)
+                        SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": f"Language: {chosen.upper()}"}, timeout=10)
+                        if not item:
+                            edit_msg(t, cid, mid, "⏳ This PDF session expired — please send the PDF again.", parse_mode="HTML")
+                        else:
+                            item["lang"] = chosen
+                            ptxt, pkb = format_pdf_preview(item["book"], chosen)
+                            edit_msg(t, cid, mid, ptxt, pkb, parse_mode="HTML")
+                    elif data in ("pdf:go:f", "pdf:go:m"):
+                        item = pending_pdfs.get(cb_uid)
+                        if not item:
+                            SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Expired"}, timeout=10)
+                            edit_msg(t, cid, mid, "⏳ This PDF session expired — please send the PDF again.", parse_mode="HTML")
+                        elif cb_uid in active_pdf_users:
+                            SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Already generating a book..."}, timeout=10)
+                        else:
+                            chosen_lang = item.get("lang") or ""
+                            if chosen_lang not in ("uz", "ru", "en"):
+                                SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Pick a language first"}, timeout=10)
+                            else:
+                                tier = consume_credit(conn, cb_uid, today_uz(), kind="pdf")
+                                if not tier:
+                                    SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Limit reached"}, timeout=10)
+                                    send_msg(t, cid, "Daily free limit reached! Upgrade with Stars or `/invite` a friend:", buy_kb())
+                                else:
+                                    SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Starting audiobook..."}, timeout=10)
+                                    pending_pdfs.pop(cb_uid, None)
+                                    active_pdf_users.add(cb_uid)
+                                    is_male_pdf = data == "pdf:go:m"
+                                    threading.Thread(
+                                        target=run_pdf_audiobook_worker,
+                                        args=(t, bu, cb_uid, cid, mid, item["book"], chosen_lang, is_male_pdf, active_pdf_users),
+                                        daemon=True,
+                                    ).start()
                 elif data.startswith("adm:") and cb_uid == oid:
                     SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"]}, timeout=10)
                     mid = cb["message"]["message_id"]
@@ -840,8 +1045,8 @@ def bot_loop():
             if txt.startswith("/start"):
                 send_msg(
                     t, cid,
-                    f"🚀 <b>Meet @{bu} — Your Instant AI Voice Assistant!</b>\n\n"
-                    f"Tired of listening to long voice notes or need realistic voiceovers in seconds?\n\n"
+                    f"🚀 <b>Meet @{bu} — Your Instant AI Voice &amp; Audiobook Assistant!</b>\n\n"
+                    f"Tired of listening to long voice notes or reading long PDFs?\n\n"
                     f"<b>Just send a message — no setup needed:</b>\n\n"
                     f"1️⃣ <b>🎙 Voice → Text</b>\n"
                     f"Send or forward any voice note, audio, or video circle — get clean, readable text in 1 second.\n\n"
@@ -850,10 +1055,12 @@ def bot_loop():
                     f"• Female voice: just send your text (or <code>/tts text</code>)\n"
                     f"• Male voice: <code>/tts_m your text</code>\n"
                     f"<i>(Typos &amp; commas are fixed automatically. Use <code>/tts_raw text</code> for exact text.)</i>\n\n"
+                    f"3️⃣ <b>📚 PDF → Audiobook</b>\n"
+                    f"Send any <b>.pdf</b> book or document — I'll clean it, split it into chapters, and send you ready-to-listen MP3 audiobook parts!\n\n"
                     f"🌍 <b>Auto-detects:</b> 🇺🇿 O'zbek • 🇷🇺 Русский • 🇬🇧 English\n"
                     f"🎁 <b>Free every day:</b> <b>{FREE_DAILY_LIMIT} free uses/day</b> + <b>+{REFERRAL_BONUS} bonus credits</b> per friend (/invite)\n\n"
                     f"⚡ <b>Commands:</b> /help • /lang • /balance • /invite • /buy\n\n"
-                    f"👇 <b>Try it now — send a voice note or type any text!</b>",
+                    f"👇 <b>Try it now — send a voice note, type any text, or upload a PDF!</b>",
                     parse_mode="HTML",
                 )
                 continue
@@ -991,6 +1198,49 @@ def bot_loop():
                     continue
                 run_tts_job(t, gk, bu, conn, uid, cid, today, txt, detected_lang, False, False)
                 continue
+
+            doc = msg.get("document")
+            if doc:
+                doc_name = (doc.get("file_name") or "").strip()
+                doc_mime = (doc.get("mime_type") or "").lower()
+                is_pdf = doc_name.lower().endswith(".pdf") or doc_mime == "application/pdf"
+                if is_pdf:
+                    if extract_pdf_book is None or synthesize_chapter_mp3 is None:
+                        send_msg(t, cid, "❌ PDF audiobook engine is not installed on this server yet.")
+                        continue
+                    if uid in active_pdf_users:
+                        send_msg(t, cid, "⏳ Your previous PDF audiobook is still generating. Please wait until it finishes!")
+                        continue
+                    fsize = int(doc.get("file_size") or 0)
+                    if fsize > 20 * 1024 * 1024:
+                        send_msg(t, cid, "❌ Telegram bots can only download files up to <b>20 MB</b>. Please send a smaller PDF.", parse_mode="HTML")
+                        continue
+                    status_mid = send_msg_id(t, cid, f"📖 Reading <b>{html.escape(doc_name or 'your PDF')}</b>...", parse_mode="HTML")
+                    try:
+                        fp = SESSION.get(api(t, "getFile"), params={"file_id": doc["file_id"]}, timeout=20).json()["result"]["file_path"]
+                        pdf_bytes = SESSION.get(f"https://api.telegram.org/file/bot{t}/{fp}", timeout=60).content
+                        book = extract_pdf_book(pdf_bytes, fallback_title=doc_name or "Audiobook")
+                        detected_lang = detect_tts_lang(gk, book.sample_text)
+                        pending_pdfs[uid] = {"book": book, "lang": detected_lang}
+                        ptxt, pkb = format_pdf_preview(book, detected_lang)
+                        if status_mid:
+                            edit_msg(t, cid, status_mid, ptxt, pkb, parse_mode="HTML")
+                        else:
+                            send_msg(t, cid, ptxt, pkb, parse_mode="HTML")
+                    except ValueError as ve:
+                        err_txt = f"❌ {html.escape(str(ve))}"
+                        if status_mid:
+                            edit_msg(t, cid, status_mid, err_txt, parse_mode="HTML")
+                        else:
+                            send_msg(t, cid, err_txt, parse_mode="HTML")
+                    except Exception as e:
+                        print(f"[render] pdf parse err: {e}", flush=True)
+                        err_txt = "❌ Could not process this PDF — please try another file."
+                        if status_mid:
+                            edit_msg(t, cid, status_mid, err_txt, parse_mode="HTML")
+                        else:
+                            send_msg(t, cid, err_txt, parse_mode="HTML")
+                    continue
 
             media = msg.get("voice") or msg.get("audio") or msg.get("video_note")
             if media:
