@@ -7,10 +7,11 @@ Edge TTS concurrent chunked synthesis) with zero FFmpeg dependency so it runs cl
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 import pymupdf as fitz
 import requests
@@ -22,6 +23,57 @@ MAX_CHAPTERS = 25
 MAX_OCR_PAGES = 30
 OCR_SPACE_ENDPOINT = "https://api.ocr.space/parse/image"
 OCR_MAX_BYTES = 940 * 1024  # Safely under OCR.space 1 MB free limit
+
+VIBE_PRESETS: dict[str, dict[str, Any]] = {
+    "classic": {
+        "id": "classic",
+        "name": "Classic Audible",
+        "emoji": "🎧",
+        "short_desc": "Natural studio pace + Track 00 Opening Meaning Intro.",
+        "rate": "+0%",
+        "pitch": "+0Hz",
+        "include_opening_track": True,
+        "include_chapter_notes": False,
+    },
+    "storyteller": {
+        "id": "storyteller",
+        "name": "Warm Storyteller",
+        "emoji": "🕯️",
+        "short_desc": "Unhurried calm pace (-6%) & deeper warm tone (-2Hz).",
+        "rate": "-6%",
+        "pitch": "-2Hz",
+        "include_opening_track": True,
+        "include_chapter_notes": False,
+    },
+    "meaning": {
+        "id": "meaning",
+        "name": "Deep Meaning & Study",
+        "emoji": "💡",
+        "short_desc": "Opening intro + spoken chapter hook & Key Takeaway recaps.",
+        "rate": "+0%",
+        "pitch": "+0Hz",
+        "include_opening_track": True,
+        "include_chapter_notes": True,
+    },
+    "focus": {
+        "id": "focus",
+        "name": "Fast Focus",
+        "emoji": "⚡",
+        "short_desc": "Brisk pace (+12%) for quick listening & study.",
+        "rate": "+12%",
+        "pitch": "+0Hz",
+        "include_opening_track": True,
+        "include_chapter_notes": False,
+    },
+}
+
+
+@dataclass
+class BookVibe:
+    mood_label: str
+    tagline: str
+    opening_intro: str
+    recommended_vibe: str = "classic"
 
 SKIP_SECTION_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("front_matter", re.compile(r"\b(copyright|all rights reserved|isbn|cataloging-in-publication|published by|legal notice|colophon)\b", re.I)),
@@ -530,13 +582,13 @@ def _strip_id3v2(mp3_bytes: bytes) -> bytes:
     return mp3_bytes
 
 
-async def _synth_chunk(text: str, voice: str, retries: int = 3) -> bytes:
+async def _synth_chunk(text: str, voice: str, *, rate: str = "+0%", pitch: str = "+0Hz", retries: int = 3) -> bytes:
     import edge_tts
 
     last_err: Exception | None = None
     for attempt in range(retries):
         try:
-            comm = edge_tts.Communicate(text, voice)
+            comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
             buf = bytearray()
             async for chunk in comm.stream():
                 if chunk.get("type") == "audio":
@@ -553,6 +605,9 @@ async def _synth_chunk(text: str, voice: str, retries: int = 3) -> bytes:
 async def _synthesize_chapter_async(
     text: str,
     voice: str,
+    *,
+    rate: str = "+0%",
+    pitch: str = "+0Hz",
     concurrency: int = 4,
     on_chunk_done: Callable[[int, int], None] | None = None,
 ) -> bytes:
@@ -566,7 +621,7 @@ async def _synthesize_chapter_async(
     async def worker(idx: int, chunk_text: str) -> None:
         nonlocal done_count
         async with sem:
-            data = await _synth_chunk(chunk_text, voice)
+            data = await _synth_chunk(chunk_text, voice, rate=rate, pitch=pitch)
             results[idx] = _strip_id3v2(data)
             done_count += 1
             if on_chunk_done:
@@ -582,8 +637,142 @@ async def _synthesize_chapter_async(
 def synthesize_chapter_mp3(
     text: str,
     voice: str,
+    *,
+    rate: str = "+0%",
+    pitch: str = "+0Hz",
     concurrency: int = 4,
     on_chunk_done: Callable[[int, int], None] | None = None,
 ) -> bytes:
     """Synthesize a full chapter into a single valid MP3 byte buffer."""
-    return asyncio.run(_synthesize_chapter_async(text, voice, concurrency=concurrency, on_chunk_done=on_chunk_done))
+    return asyncio.run(
+        _synthesize_chapter_async(
+            text, voice, rate=rate, pitch=pitch, concurrency=concurrency, on_chunk_done=on_chunk_done
+        )
+    )
+
+
+def _fallback_vibe(book: ExtractedBook, lang: str) -> BookVibe:
+    n = len(book.chapters)
+    author_part = f" by {book.author}" if book.author and book.author != "UzScribe Audiobook" else ""
+    if lang == "uz":
+        return BookVibe(
+            mood_label="Iliq va qiziqarli",
+            tagline=f"{book.title} — {n} qismdan iborat toza audiokitob.",
+            opening_intro=(
+                f"Xush kelibsiz! Qulay joylashib oling va {book.title} audiokitobini tinglashga tayyorlaning. "
+                f"Ushbu {n} qismli audiokitob asarning eng muhim g'oyalari va voqealarini sizga tushunarli va ravon tarzda yetkazadi. "
+                f"Keling, birinchi qismdan boshlaymiz."
+            ),
+            recommended_vibe="classic",
+        )
+    if lang == "ru":
+        return BookVibe(
+            mood_label="Тёплое и увлекательное",
+            tagline=f"{book.title} — чистая аудиокнига в {n} частях.",
+            opening_intro=(
+                f"Добро пожаловать! Устраивайтесь поудобнее и приготовьтесь слушать аудиокнигу {book.title}. "
+                f"В этих {n} частях собраны главные идеи и атмосфера книги без лишнего шума и отвлечений. "
+                f"Давайте начнём с первой главы."
+            ),
+            recommended_vibe="classic",
+        )
+    return BookVibe(
+        mood_label="Warm & Engaging",
+        tagline=f"Clean studio narration of {book.title}{author_part} across {n} part(s).",
+        opening_intro=(
+            f"Welcome. Take a breath, settle in, and enjoy {book.title}{author_part}. "
+            f"Across {n} part{'s' if n != 1 else ''}, this audiobook brings the core ideas and story directly to your ears, "
+            f"cleanly narrated without interruptions. Let's begin."
+        ),
+        recommended_vibe="classic",
+    )
+
+
+def generate_book_vibe(
+    book: ExtractedBook,
+    lang: str,
+    llm_fn: Callable[[str, str], str] | None = None,
+) -> BookVibe:
+    """Detect mood & write Track 00 Opening Meaning Hook in the book's language (UZ / RU / EN)."""
+    fallback = _fallback_vibe(book, lang)
+    if not llm_fn or not book.chapters:
+        return fallback
+
+    lang_name = {"uz": "Uzbek Latin (using o', g', sh, ch)", "ru": "Russian", "en": "English"}.get(lang, "English")
+    sample_indices = sorted({0, len(book.chapters) // 2, len(book.chapters) - 1})
+    excerpts = "\n".join(
+        f"[{book.chapters[i].title}]: {re.sub(r'\\s+', ' ', book.chapters[i].text[:450]).strip()}"
+        for i in sample_indices
+    )
+    ch_list = ", ".join(c.title for c in book.chapters[:15])
+
+    sys_prompt = (
+        f"You are an acclaimed Audible audiobook producer crafting the opening atmosphere for a listener. "
+        f"Write ALL output text strictly in {lang_name}. "
+        "Inspect the book title, author, chapter list, and excerpts inside <text> tags. "
+        "Write an inviting, warm, human-sounding spoken opening intro (55 to 90 words) that helps a listener "
+        "immediately feel the vibe and understand the deeper meaning of the book before Chapter 1 begins. "
+        "Avoid markdown symbols, asterisks, or clichés. "
+        "Pick recommended_vibe from [classic, storyteller, meaning, focus]. "
+        "Return ONLY valid JSON: "
+        '{"mood_label": "2-4 words", "tagline": "1 crisp sentence (max 130 chars)", '
+        '"opening_intro": "55-90 word warm spoken opening script", "recommended_vibe": "classic"}'
+    )
+    user_payload = f"Title: {book.title}\nAuthor: {book.author}\nParts ({len(book.chapters)}): {ch_list}\n\nExcerpts:\n{excerpts}"
+    try:
+        raw = llm_fn(sys_prompt, user_payload).strip()
+        m = re.search(r"\{.*\}", raw, re.S)
+        if not m:
+            return fallback
+        data = json.loads(m.group(0))
+        intro = re.sub(r"[*_`#<>]+", "", str(data.get("opening_intro") or "")).strip()
+        if len(intro.split()) < 18:
+            intro = fallback.opening_intro
+        mood = str(data.get("mood_label") or fallback.mood_label).strip()[:45]
+        tagline = str(data.get("tagline") or fallback.tagline).strip()[:160]
+        rec = str(data.get("recommended_vibe") or "classic").strip().lower()
+        if rec not in VIBE_PRESETS:
+            rec = "classic"
+        return BookVibe(mood_label=mood, tagline=tagline, opening_intro=intro, recommended_vibe=rec)
+    except Exception as e:
+        print(f"[render] vibe gen err: {e}", flush=True)
+        return fallback
+
+
+def build_chapter_narration_text(
+    ch: BookChapter,
+    lang: str,
+    include_notes: bool,
+    llm_fn: Callable[[str, str], str] | None = None,
+) -> str:
+    """Optionally prepend a 1-sentence chapter hook and append a spoken Key Takeaway (Deep Meaning mode)."""
+    if not include_notes or not llm_fn or len(ch.text.split()) < 40:
+        return ch.text
+    lang_name = {"uz": "Uzbek Latin", "ru": "Russian", "en": "English"}.get(lang, "English")
+    sys_prompt = (
+        f"You are an audiobook study guide producer writing in {lang_name}. "
+        "Given a chapter excerpt inside <text> tags, return ONLY valid JSON with: "
+        '{"hook": "1 short inviting sentence (max 20 words) introducing what the listener is about to discover", '
+        '"takeaway": "1 crisp memorable Key Takeaway sentence (max 28 words) summarizing the core lesson"}. '
+        "No markdown symbols."
+    )
+    excerpt = f"Chapter: {ch.title}\n\n{ch.text[:1800]}"
+    try:
+        raw = llm_fn(sys_prompt, excerpt).strip()
+        m = re.search(r"\{.*\}", raw, re.S)
+        if not m:
+            return ch.text
+        data = json.loads(m.group(0))
+        hook = re.sub(r"[*_`#<>]+", "", str(data.get("hook") or "")).strip()
+        takeaway = re.sub(r"[*_`#<>]+", "", str(data.get("takeaway") or "")).strip()
+        takeaway_label = {"uz": "Asosiy xulosa:", "ru": "Главный вывод:", "en": "Key takeaway:"}.get(lang, "Key takeaway:")
+        parts = []
+        if hook:
+            parts.append(hook)
+        parts.append(ch.text)
+        if takeaway:
+            parts.append(f"{takeaway_label} {takeaway}")
+        return "\n\n".join(parts)
+    except Exception as e:
+        print(f"[render] chapter note err: {e}", flush=True)
+        return ch.text

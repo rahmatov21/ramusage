@@ -32,15 +32,23 @@ except ImportError:
 
 try:
     from pdf_audiobook import (
+        VIBE_PRESETS,
+        BookVibe,
         ExtractedBook,
         _sanitize_filename,
+        build_chapter_narration_text,
         extract_pdf_book,
+        generate_book_vibe,
         synthesize_chapter_mp3,
     )
 except ImportError:
+    VIBE_PRESETS = {}  # type: ignore[assignment]
+    BookVibe = None  # type: ignore[assignment]
     ExtractedBook = None  # type: ignore[assignment]
     _sanitize_filename = None  # type: ignore[assignment]
+    build_chapter_narration_text = None  # type: ignore[assignment]
     extract_pdf_book = None  # type: ignore[assignment]
+    generate_book_vibe = None  # type: ignore[assignment]
     synthesize_chapter_mp3 = None  # type: ignore[assignment]
 
 DB_PATH = Path(__file__).resolve().parent / "scribe_users.db"
@@ -693,8 +701,14 @@ def _fmt_duration(minutes: int) -> str:
     return f"~{h}h {m}m" if m else f"~{h}h"
 
 
-def format_pdf_preview(book: "ExtractedBook", lang: str) -> tuple[str, dict]:
+def format_pdf_preview(
+    book: "ExtractedBook",
+    lang: str,
+    vibe_id: str = "classic",
+    book_vibe: "BookVibe | None" = None,
+) -> tuple[str, dict]:
     lang_str = LANG_LABELS.get(lang, "❓ Choose language below")
+    vibe = VIBE_PRESETS.get(vibe_id, VIBE_PRESETS.get("classic", {"emoji": "🎧", "name": "Classic Audible", "short_desc": ""}))
     trunc_note = "\n<i>⚠️ Large book — first ~250k chars will be converted.</i>" if book.truncated else ""
     if book.ocr_pages_done > 0:
         scan_note = f"\n<i>🔎 OCR read {book.ocr_pages_done} scanned page(s).</i>"
@@ -702,15 +716,20 @@ def format_pdf_preview(book: "ExtractedBook", lang: str) -> tuple[str, dict]:
         scan_note = f"\n<i>ℹ️ Skipped {book.scanned_pages} image-only page(s).</i>"
     else:
         scan_note = ""
+    mood_line = f"✨ <b>Mood:</b> {html.escape(book_vibe.mood_label)}\n" if book_vibe and book_vibe.mood_label else ""
+    tag_line = f"<i>“{html.escape(book_vibe.tagline)}”</i>\n\n" if book_vibe and book_vibe.tagline else "\n"
     txt = (
         f"📚 <b>PDF Audiobook Ready</b>\n\n"
         f"📖 <b>Title:</b> {html.escape(book.title)}\n"
         f"✍️ <b>Author:</b> {html.escape(book.author)}\n"
-        f"📄 <b>Pages:</b> <code>{book.total_pages}</code> | 🎧 <b>Parts:</b> <code>{len(book.chapters)}</code>\n"
+        f"{mood_line}"
+        f"📄 <b>Pages:</b> <code>{book.total_pages}</code> | 🎧 <b>Parts:</b> <code>{len(book.chapters)}</code> + <b>Track 00 Intro</b>\n"
         f"📝 <b>Words:</b> <code>{book.total_words:,}</code> ({_fmt_duration(book.est_minutes)})\n"
-        f"🌍 <b>Voice Language:</b> {lang_str}"
-        f"{scan_note}{trunc_note}\n\n"
-        f"{'👇 <b>Pick a voice to start generating:</b>' if lang in ('uz', 'ru', 'en') else '👇 <b>First, select the book language:</b>'}"
+        f"🌍 <b>Language:</b> {lang_str}\n"
+        f"{vibe['emoji']} <b>Vibe:</b> {html.escape(vibe['name'])} — <i>{html.escape(vibe['short_desc'])}</i>\n"
+        f"{tag_line}"
+        f"{scan_note}{trunc_note}\n"
+        f"{'👇 <b>Pick a voice to start generating (or change vibe):</b>' if lang in ('uz', 'ru', 'en') else '👇 <b>First, select the book language:</b>'}"
     )
     rows: list[list[dict]] = []
     if lang in ("uz", "ru", "en"):
@@ -718,6 +737,14 @@ def format_pdf_preview(book: "ExtractedBook", lang: str) -> tuple[str, dict]:
             {"text": "👩 Female Voice", "callback_data": "pdf:go:f"},
             {"text": "👨 Male Voice", "callback_data": "pdf:go:m"},
         ])
+    rows.append([
+        {"text": ("✅ " if vibe_id == "classic" else "") + "🎧 Classic", "callback_data": "pdf:vibe:classic"},
+        {"text": ("✅ " if vibe_id == "storyteller" else "") + "🕯️ Storyteller", "callback_data": "pdf:vibe:storyteller"},
+    ])
+    rows.append([
+        {"text": ("✅ " if vibe_id == "meaning" else "") + "💡 Deep Meaning", "callback_data": "pdf:vibe:meaning"},
+        {"text": ("✅ " if vibe_id == "focus" else "") + "⚡ Fast Focus", "callback_data": "pdf:vibe:focus"},
+    ])
     rows.append([
         {"text": ("✅ " if lang == "uz" else "") + "🇺🇿 UZ", "callback_data": "pdf:lang:uz"},
         {"text": ("✅ " if lang == "ru" else "") + "🇷🇺 RU", "callback_data": "pdf:lang:ru"},
@@ -729,6 +756,7 @@ def format_pdf_preview(book: "ExtractedBook", lang: str) -> tuple[str, dict]:
 
 def run_pdf_audiobook_worker(
     t: str,
+    gk: str,
     bu: str,
     uid: int,
     cid: int,
@@ -736,14 +764,44 @@ def run_pdf_audiobook_worker(
     book: "ExtractedBook",
     lang: str,
     is_male: bool,
+    vibe_id: str,
+    book_vibe: "BookVibe | None",
     active_set: set[int],
 ):
     ws = requests.Session()
     voice_pair = TTS_VOICES.get(lang, TTS_VOICES["en"])
     voice = voice_pair[1] if is_male else voice_pair[0]
     voice_label = "Male" if is_male else "Female"
+    vibe = VIBE_PRESETS.get(vibe_id, VIBE_PRESETS.get("classic", {"emoji": "🎧", "name": "Classic Audible", "rate": "+0%", "pitch": "+0Hz", "include_opening_track": True, "include_chapter_notes": False}))
+    rate = vibe.get("rate", "+0%")
+    pitch = vibe.get("pitch", "+0Hz")
+    include_notes = bool(vibe.get("include_chapter_notes", False))
     total_parts = len(book.chapters)
     sent_parts = 0
+    intro_sent = False
+
+    def _worker_llm(sys_p: str, usr_p: str) -> str:
+        for m in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+            r = ws.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {gk}", "Content-Type": "application/json"},
+                json={
+                    "model": m,
+                    "reasoning_effort": "low",
+                    "temperature": 0.3,
+                    "max_completion_tokens": 512,
+                    "messages": [
+                        {"role": "system", "content": sys_p},
+                        {"role": "user", "content": f"<text>\n{usr_p[:4000]}\n</text>"},
+                    ],
+                },
+                timeout=25,
+            )
+            if r.ok:
+                out = (r.json()["choices"][0]["message"].get("content") or "").strip()
+                if out:
+                    return out
+        return ""
 
     def _edit_status(msg_html: str):
         if status_mid:
@@ -757,19 +815,49 @@ def run_pdf_audiobook_worker(
                 pass
 
     try:
+        # Track 00: Separate Opening Meaning Hook audio right before Chapter 1
+        if vibe.get("include_opening_track", True):
+            bv = book_vibe or generate_book_vibe(book, lang, _worker_llm)
+            if bv and bv.opening_intro:
+                _edit_status(
+                    f"🎬 <b>Generating Track 00: Opening Meaning Intro...</b>\n"
+                    f"📖 {html.escape(book.title)}\n"
+                    f"{vibe['emoji']} Vibe: <b>{html.escape(vibe['name'])}</b> | 🎙 {LANG_LABELS.get(lang, lang.upper())} ({voice_label})"
+                )
+                try:
+                    ws.post(api(t, "sendChatAction"), json={"chat_id": cid, "action": "upload_voice"}, timeout=10)
+                except Exception:
+                    pass
+                intro_mp3 = synthesize_chapter_mp3(bv.opening_intro, voice, rate=rate, pitch=pitch, concurrency=2)
+                if intro_mp3:
+                    resp0 = ws.post(
+                        api(t, "sendAudio"),
+                        data={
+                            "chat_id": cid,
+                            "title": f"00 — Opening Intro ({book.title[:36]})",
+                            "performer": book.author[:64],
+                            "caption": f"🎬 Track 00 — Opening Meaning Intro\n📖 {book.title}\n{vibe['emoji']} {vibe['name']} • @{bu}"[:1000],
+                        },
+                        files={"audio": ("00_Opening_Intro.mp3", intro_mp3, "audio/mpeg")},
+                        timeout=60,
+                    ).json()
+                    if resp0.get("ok"):
+                        intro_sent = True
+
         for idx, ch in enumerate(book.chapters, 1):
             _edit_status(
                 f"🎧 <b>Generating Audiobook...</b>\n"
                 f"📖 {html.escape(book.title)}\n"
                 f"🔊 Part <code>{idx}/{total_parts}</code>: <i>{html.escape(ch.title[:60])}</i>\n"
-                f"🎙 Voice: {LANG_LABELS.get(lang, lang.upper())} ({voice_label})"
+                f"{vibe['emoji']} Vibe: <b>{html.escape(vibe['name'])}</b> | 🎙 {LANG_LABELS.get(lang, lang.upper())} ({voice_label})"
             )
             try:
                 ws.post(api(t, "sendChatAction"), json={"chat_id": cid, "action": "upload_voice"}, timeout=10)
             except Exception:
                 pass
 
-            mp3_bytes = synthesize_chapter_mp3(ch.text, voice, concurrency=4)
+            narration_text = build_chapter_narration_text(ch, lang, include_notes, _worker_llm) if include_notes else ch.text
+            mp3_bytes = synthesize_chapter_mp3(narration_text, voice, rate=rate, pitch=pitch, concurrency=4)
             if not mp3_bytes:
                 continue
 
@@ -778,7 +866,7 @@ def run_pdf_audiobook_worker(
             caption = (
                 f"🎧 {book.title}\n"
                 f"Part {idx}/{total_parts}: {ch.title} (pp. {ch.start_page}-{ch.end_page})\n"
-                f"@{bu}"
+                f"{vibe['emoji']} {vibe['name']} • @{bu}"
             )[:1000]
             resp = ws.post(
                 api(t, "sendAudio"),
@@ -797,10 +885,12 @@ def run_pdf_audiobook_worker(
                 print(f"[render] pdf sendAudio err part {idx}: {str(resp)[:200]}", flush=True)
 
         if sent_parts > 0:
+            intro_note = " + Track 00 Intro" if intro_sent else ""
             _edit_status(
                 f"✅ <b>Audiobook Complete!</b>\n"
                 f"📖 {html.escape(book.title)}\n"
-                f"🎧 Sent <code>{sent_parts}/{total_parts}</code> audio part(s) ({_fmt_duration(book.est_minutes)})."
+                f"{vibe['emoji']} Vibe: <b>{html.escape(vibe['name'])}</b>\n"
+                f"🎧 Sent <code>{sent_parts}/{total_parts}</code> part(s){intro_note} ({_fmt_duration(book.est_minutes)})."
             )
         else:
             _edit_status("❌ Could not generate audio from this PDF. Please try again.")
@@ -946,7 +1036,24 @@ def bot_loop():
                             edit_msg(t, cid, mid, "⏳ This PDF session expired — please send the PDF again.", parse_mode="HTML")
                         else:
                             item["lang"] = chosen
-                            ptxt, pkb = format_pdf_preview(item["book"], chosen)
+                            bv = generate_book_vibe(
+                                item["book"],
+                                chosen,
+                                lambda sp, up: groq_llm(gk, sp, up, model="openai/gpt-oss-120b", tag="text", temperature=0.3),
+                            )
+                            item["book_vibe"] = bv
+                            ptxt, pkb = format_pdf_preview(item["book"], chosen, item.get("vibe", "classic"), bv)
+                            edit_msg(t, cid, mid, ptxt, pkb, parse_mode="HTML")
+                    elif data.startswith("pdf:vibe:") and data[9:] in VIBE_PRESETS:
+                        chosen_vibe = data[9:]
+                        item = pending_pdfs.get(cb_uid)
+                        vmeta = VIBE_PRESETS[chosen_vibe]
+                        SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": f"{vmeta['emoji']} {vmeta['name']}"}, timeout=10)
+                        if not item:
+                            edit_msg(t, cid, mid, "⏳ This PDF session expired — please send the PDF again.", parse_mode="HTML")
+                        else:
+                            item["vibe"] = chosen_vibe
+                            ptxt, pkb = format_pdf_preview(item["book"], item.get("lang", ""), chosen_vibe, item.get("book_vibe"))
                             edit_msg(t, cid, mid, ptxt, pkb, parse_mode="HTML")
                     elif data in ("pdf:go:f", "pdf:go:m"):
                         item = pending_pdfs.get(cb_uid)
@@ -971,7 +1078,12 @@ def bot_loop():
                                     is_male_pdf = data == "pdf:go:m"
                                     threading.Thread(
                                         target=run_pdf_audiobook_worker,
-                                        args=(t, bu, cb_uid, cid, mid, item["book"], chosen_lang, is_male_pdf, active_pdf_users),
+                                        args=(
+                                            t, gk, bu, cb_uid, cid, mid,
+                                            item["book"], chosen_lang, is_male_pdf,
+                                            item.get("vibe", "classic"), item.get("book_vibe"),
+                                            active_pdf_users,
+                                        ),
                                         daemon=True,
                                     ).start()
                 elif data.startswith("adm:") and cb_uid == oid:
@@ -1223,8 +1335,18 @@ def bot_loop():
                         pdf_bytes = SESSION.get(f"https://api.telegram.org/file/bot{t}/{fp}", timeout=60).content
                         book = extract_pdf_book(pdf_bytes, fallback_title=doc_name or "Audiobook", ocr_api_key=ocr_key)
                         detected_lang = detect_tts_lang(gk, book.sample_text)
-                        pending_pdfs[uid] = {"book": book, "lang": detected_lang}
-                        ptxt, pkb = format_pdf_preview(book, detected_lang)
+                        bv = (
+                            generate_book_vibe(
+                                book,
+                                detected_lang,
+                                lambda sp, up: groq_llm(gk, sp, up, model="openai/gpt-oss-120b", tag="text", temperature=0.3),
+                            )
+                            if detected_lang in ("uz", "ru", "en")
+                            else None
+                        )
+                        rec_vibe = bv.recommended_vibe if bv else "classic"
+                        pending_pdfs[uid] = {"book": book, "lang": detected_lang, "vibe": rec_vibe, "book_vibe": bv}
+                        ptxt, pkb = format_pdf_preview(book, detected_lang, rec_vibe, bv)
                         if status_mid:
                             edit_msg(t, cid, status_mid, ptxt, pkb, parse_mode="HTML")
                         else:
